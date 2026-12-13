@@ -6,8 +6,9 @@ use crate::gui::modals::{kv_line, modal_shell};
 use crate::gui::root::AceApp;
 use crate::gui::state::{ModalState, ServerToolsTab};
 use crate::gui::theme::Palette;
-use crate::i18n::{t, Msg};
+use crate::i18n::{t, tf, Msg};
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::table::DataTable;
@@ -48,67 +49,96 @@ impl AceApp {
                     .and_then(|s| s.server_info.clone());
 
                 let body: AnyElement = match active {
-                    ServerToolsTab::Processes => v_flex()
-                        .h(px(370.))
-                        .w_full()
-                        .gap(px(8.))
-                        .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .items_center()
-                                .child(
-                                    Button::new("st-kill-q")
-                                        .danger()
-                                        .xsmall()
-                                        .label(t(Msg::KillQuery))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.kill_selected_process(false, window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("st-kill-c")
-                                        .outline()
-                                        .xsmall()
-                                        .label(t(Msg::KillConnection))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.kill_selected_process(true, window, cx);
-                                        })),
-                                )
-                                .child(div().flex_1())
-                                .child(
-                                    Button::new("st-ref-p")
-                                        .ghost()
-                                        .xsmall()
-                                        .loading(is_loading)
-                                        .icon(Icon::new(Lucide::RefreshCw).size(px(12.)))
-                                        .label(t(Msg::Refresh))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.refresh_server_tools(window, cx);
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .border_1()
-                                .border_color(p.border)
-                                .rounded(px(6.))
-                                .overflow_hidden()
-                                .child(loading_pane(
-                                    "st-proc-loading",
-                                    is_loading,
-                                    procs_empty,
-                                    t(Msg::LoadingProcesses),
-                                    p,
-                                    DataTable::new(proc_table)
-                                        .stripe(true)
-                                        .bordered(false)
-                                        .small(),
-                                )),
-                        )
-                        .into_any_element(),
+                    ServerToolsTab::Processes => {
+                        let total = processes.len();
+                        let sleep = processes
+                            .iter()
+                            .filter(|p| p.command.eq_ignore_ascii_case("Sleep"))
+                            .count();
+                        let query = processes
+                            .iter()
+                            .filter(|p| p.command.eq_ignore_ascii_case("Query"))
+                            .count();
+                        let max_time = processes.iter().map(|p| p.time_secs).max().unwrap_or(0);
+                        let stats = tf(
+                            Msg::ProcesslistStats,
+                            &[
+                                ("total", &total.to_string()),
+                                ("sleep", &sleep.to_string()),
+                                ("query", &query.to_string()),
+                                ("max", &max_time.to_string()),
+                            ],
+                        );
+                        v_flex()
+                            .h(px(370.))
+                            .w_full()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        Button::new("st-kill-q")
+                                            .danger()
+                                            .xsmall()
+                                            .label(t(Msg::KillQuery))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.kill_selected_process(false, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("st-kill-c")
+                                            .outline()
+                                            .xsmall()
+                                            .label(t(Msg::KillConnection))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.kill_selected_process(true, window, cx);
+                                            })),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        Button::new("st-ref-p")
+                                            .ghost()
+                                            .xsmall()
+                                            .loading(is_loading)
+                                            .icon(Icon::new(Lucide::RefreshCw).size(px(12.)))
+                                            .label(t(Msg::Refresh))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.refresh_server_tools(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .rounded(px(6.))
+                                    .overflow_hidden()
+                                    .child(loading_pane(
+                                        "st-proc-loading",
+                                        is_loading,
+                                        procs_empty,
+                                        t(Msg::LoadingProcesses),
+                                        p,
+                                        DataTable::new(proc_table)
+                                            .stripe(true)
+                                            .bordered(false)
+                                            .small(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .px(px(4.))
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(stats),
+                            )
+                            .into_any_element()
+                    }
                     ServerToolsTab::Variables => v_flex()
                         .h(px(370.))
                         .w_full()
@@ -257,21 +287,30 @@ impl AceApp {
                                     ),
                                 ]
                                 .into_iter()
-                                .map(|(t, lbl, ic)| {
-                                    Button::new(SharedString::from(format!("st-tab-{lbl}")))
-                                        .ghost()
-                                        .small()
-                                        .toggled(active == t)
-                                        .icon(Icon::new(ic).size(px(12.)))
-                                        .label(lbl)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(ModalState::ServerTools { tab, .. }) =
-                                                this.modal.as_mut()
-                                            {
-                                                *tab = t;
-                                            }
-                                            cx.notify();
-                                        }))
+                                .map(|(tab_kind, lbl, ic)| {
+                                    let selected = active == tab_kind;
+                                    let mut btn = Button::new(SharedString::from(format!(
+                                        "st-tab-{lbl}"
+                                    )))
+                                    .small()
+                                    .selected(selected)
+                                    .toggled(selected)
+                                    .icon(Icon::new(ic).size(px(12.)))
+                                    .label(lbl)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(ModalState::ServerTools { tab, .. }) =
+                                            this.modal.as_mut()
+                                        {
+                                            *tab = tab_kind;
+                                        }
+                                        cx.notify();
+                                    }));
+                                    btn = if selected {
+                                        btn.primary()
+                                    } else {
+                                        btn.ghost()
+                                    };
+                                    btn
                                 }),
                             ),
                         )

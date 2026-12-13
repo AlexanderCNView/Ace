@@ -499,6 +499,10 @@ define_messages! {
     ServerInfoUnavailable => { en: "Server info unavailable", zh: "无法获取服务器信息" },
     ServerTools => { en: "Server Tools", zh: "服务器工具" },
     Processlist => { en: "Processlist", zh: "进程列表" },
+    ProcesslistStats => {
+        en: "{total} processes · Sleep {sleep} · Query {query} · longest {max}s",
+        zh: "共 {total} 个进程 · Sleep {sleep} · Query {query} · 最长 {max} 秒"
+    },
     Variables => { en: "Variables", zh: "变量" },
     Users => { en: "Users", zh: "用户" },
     ServerInfo => { en: "Server Info", zh: "服务器信息" },
