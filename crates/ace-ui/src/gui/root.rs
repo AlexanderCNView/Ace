@@ -904,6 +904,7 @@ gpui_kit::assets::icon_assets!(
         Copy,
         Database,
         Download,
+        EllipsisVertical,
         Eye,
         FileCode,
         Folder,

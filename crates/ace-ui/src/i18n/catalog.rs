@@ -86,6 +86,7 @@ define_messages! {
     ImportSqlFile => { en: "Import SQL File", zh: "导入 SQL 文件" },
     ServerToolsTooltip => { en: "Server Processlist, Variables, Users & Info", zh: "服务器进程列表、变量、用户和信息" },
     Disconnect => { en: "Disconnect", zh: "断开连接" },
+    WorkspaceMoreActions => { en: "More actions", zh: "更多操作" },
     QuickConnect => { en: "Quick Connect", zh: "快速连接" },
     NoMatchingFavorites => { en: "No matching favorites", zh: "没有匹配的收藏夹" },
     SaveCurrentConnectionToFavorites => { en: "Save current connection to Favorites", zh: "将当前连接保存到收藏夹" },

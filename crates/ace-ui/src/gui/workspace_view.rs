@@ -21,7 +21,7 @@ use ace_io::ExportFormat;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, Input};
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::Select;
@@ -414,7 +414,6 @@ impl AceApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active_tab = session.main_tab;
-        let console_open = session.console_open;
         let console_count = session.console.len();
         let is_sqlite = session.info.engine == ace_core::EngineKind::Sqlite;
 
@@ -525,57 +524,48 @@ impl AceApp {
                     .child(session.status.clone()),
             )
             .child(div().w(px(1.)).h(px(20.)).bg(p.hairline))
-            // Right utility icons (Console, Export, Import, Server Tools, Disconnect)
-            .child(
-                h_flex()
-                    .gap(px(2.))
-                    .items_center()
-                    .child(
-                        Button::new("tb-console")
-                            .ghost()
-                            .xsmall()
-                            .toggled(console_open)
-                            .icon(Icon::new(Lucide::SquareTerminal).size(px(13.)))
-                            .label(if console_count > 0 {
-                                format!("{console_count}")
-                            } else {
-                                String::new()
-                            })
-                            .tooltip(tf(
-                                Msg::ToggleSqlConsoleShortcut,
-                                &[("shortcut", &mod_shortcut("Shift+C"))],
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_console(cx);
-                            })),
+            // Collapse Console / Export / Import / Sync / Server Tools / Disconnect
+            // into one kebab menu so the toolbar stays quiet.
+            .child({
+                let app = cx.entity();
+                let console_label: SharedString = if console_count > 0 {
+                    tf(
+                        Msg::SqlConsoleCount,
+                        &[("count", &console_count.to_string())],
                     )
-                    .child(
-                        Button::new("tb-export")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(Lucide::Upload).size(px(13.)))
-                            .tooltip(t(Msg::ExportTableOrResults))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_export_modal(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tb-import")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(Lucide::Download).size(px(13.)))
-                            .tooltip(t(Msg::ImportSqlFile))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_import_modal(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tb-sync")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(Lucide::ArrowLeftRight).size(px(13.)))
-                            .tooltip(t(Msg::DatabaseSyncTooltip))
-                            .on_click(cx.listener(|this, _, window, cx| {
+                    .into()
+                } else {
+                    t(Msg::ToggleSqlConsole)
+                };
+                Button::new("tb-more")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(Lucide::EllipsisVertical).size(px(14.)))
+                    .tooltip(t(Msg::WorkspaceMoreActions))
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        menu.item(toolbar_menu_item(
+                            console_label.clone(),
+                            Lucide::SquareTerminal,
+                            app.clone(),
+                            |this, _, cx| this.toggle_console(cx),
+                        ))
+                        .item(toolbar_menu_item(
+                            t(Msg::Export),
+                            Lucide::Upload,
+                            app.clone(),
+                            |this, window, cx| this.open_export_modal(window, cx),
+                        ))
+                        .item(toolbar_menu_item(
+                            t(Msg::Import),
+                            Lucide::Download,
+                            app.clone(),
+                            |this, window, cx| this.open_import_modal(window, cx),
+                        ))
+                        .item(toolbar_menu_item(
+                            t(Msg::DatabaseSync),
+                            Lucide::ArrowLeftRight,
+                            app.clone(),
+                            |this, window, cx| {
                                 this.open_sync(
                                     None,
                                     crate::gui::sync::SyncScope::Structure,
@@ -583,29 +573,23 @@ impl AceApp {
                                     window,
                                     cx,
                                 );
-                            })),
-                    )
-                    .child(
-                        Button::new("tb-server-tools")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(Lucide::Activity).size(px(13.)))
-                            .tooltip(t(Msg::ServerToolsTooltip))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_server_tools_modal(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tb-disconnect")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(Lucide::LogOut).size(px(13.)))
-                            .tooltip(t(Msg::Disconnect))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.disconnect_active_tab(cx);
-                            })),
-                    ),
-            )
+                            },
+                        ))
+                        .item(toolbar_menu_item(
+                            t(Msg::ServerTools),
+                            Lucide::Activity,
+                            app.clone(),
+                            |this, window, cx| this.open_server_tools_modal(window, cx),
+                        ))
+                        .separator()
+                        .item(toolbar_menu_item(
+                            t(Msg::Disconnect),
+                            Lucide::LogOut,
+                            app.clone(),
+                            |this, _, cx| this.disconnect_active_tab(cx),
+                        ))
+                    })
+            })
             .into_any_element()
     }
 
@@ -2774,6 +2758,19 @@ fn xsmall_popup_item(label: impl Into<SharedString>) -> PopupMenuItem {
     let label = label.into();
     let shown = label.clone();
     PopupMenuItem::element(move |_, _| div().button_text_size(CONTROL_SIZE).child(shown.clone()))
+}
+
+fn toolbar_menu_item(
+    label: impl Into<SharedString>,
+    icon: Lucide,
+    app: Entity<AceApp>,
+    f: impl Fn(&mut AceApp, &mut Window, &mut Context<AceApp>) + 'static,
+) -> PopupMenuItem {
+    xsmall_popup_item(label)
+        .icon(Icon::new(icon).size(px(13.)))
+        .on_click(move |_, window, cx| {
+            app.update(cx, |this, cx| f(this, window, cx));
+        })
 }
 
 fn table_list_context_menu(
