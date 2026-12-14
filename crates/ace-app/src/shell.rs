@@ -32,13 +32,14 @@ pub async fn run_shell(url: &str) -> anyhow::Result<()> {
             server.engine_name, server.version, server.host, server.port
         );
         session.databases = conn.list_databases().await.unwrap_or_default();
-        let db = if info.engine == ace_core::EngineKind::Sqlite {
-            "main".to_string()
-        } else {
-            info.database
+        let db = match info.engine {
+            ace_core::EngineKind::Sqlite => "main".to_string(),
+            ace_core::EngineKind::Oracle => server.current_database.clone().unwrap_or_default(),
+            _ => info
+                .database
                 .clone()
                 .or(server.current_database.clone())
-                .unwrap_or_default()
+                .unwrap_or_default(),
         };
         if !db.is_empty() {
             session.current_database = Some(db.clone());
@@ -233,6 +234,7 @@ pub async fn run_shell(url: &str) -> anyhow::Result<()> {
                 Path::new(file),
                 &result,
                 app.active_session().and_then(|s| s.selected_table.as_deref()),
+                conn.dialect(),
                 &ExportOptions {
                     format: ExportFormat::Csv,
                     ..Default::default()

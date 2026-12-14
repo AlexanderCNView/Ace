@@ -92,6 +92,16 @@ impl DdlCatalog {
             EngineKind::Mysql | EngineKind::MariaDb => mysql_fallback_catalog(engine),
             EngineKind::Postgres | EngineKind::Kingbase => postgres_fallback_catalog(),
             EngineKind::Sqlite => sqlite_fallback_catalog(),
+            EngineKind::Oracle => Self {
+                engine,
+                character_sets: Vec::new(),
+                collations: Vec::new(),
+                table_engines: Vec::new(),
+                default_charset: None,
+                default_collation: None,
+                default_engine: None,
+                source: CatalogSource::Fallback,
+            },
         }
     }
 
@@ -139,7 +149,7 @@ pub fn catalog_queries(engine: EngineKind) -> Vec<(CatalogQueryKind, String)> {
              ORDER BY collname"
                 .to_string(),
         )],
-        EngineKind::Sqlite => Vec::new(),
+        EngineKind::Sqlite | EngineKind::Oracle => Vec::new(),
     }
 }
 
@@ -320,10 +330,12 @@ pub fn column_option_schema(engine: EngineKind) -> Vec<OptionField<ColumnOptionI
             widget: OptionWidgetKind::Dropdown,
         });
     }
-    fields.push(OptionField {
-        id: ColumnOptionId::Default,
-        widget: OptionWidgetKind::Text,
-    });
+    if engine != EngineKind::Oracle {
+        fields.push(OptionField {
+            id: ColumnOptionId::Default,
+            widget: OptionWidgetKind::Text,
+        });
+    }
     if engine != EngineKind::Sqlite {
         fields.push(OptionField {
             id: ColumnOptionId::Comment,
@@ -334,20 +346,24 @@ pub fn column_option_schema(engine: EngineKind) -> Vec<OptionField<ColumnOptionI
         id: ColumnOptionId::Nullable,
         widget: OptionWidgetKind::Checkbox,
     });
-    fields.push(OptionField {
-        id: ColumnOptionId::AutoIncrement,
-        widget: OptionWidgetKind::Checkbox,
-    });
+    if engine != EngineKind::Oracle {
+        fields.push(OptionField {
+            id: ColumnOptionId::AutoIncrement,
+            widget: OptionWidgetKind::Checkbox,
+        });
+    }
     if is_mysql_family(engine) {
         fields.push(OptionField {
             id: ColumnOptionId::OnUpdateCurrentTimestamp,
             widget: OptionWidgetKind::Checkbox,
         });
     }
-    fields.push(OptionField {
-        id: ColumnOptionId::PrimaryKey,
-        widget: OptionWidgetKind::Checkbox,
-    });
+    if engine != EngineKind::Oracle {
+        fields.push(OptionField {
+            id: ColumnOptionId::PrimaryKey,
+            widget: OptionWidgetKind::Checkbox,
+        });
+    }
     fields
 }
 
@@ -404,6 +420,7 @@ pub fn data_types(engine: EngineKind) -> &'static [&'static str] {
         EngineKind::Mysql | EngineKind::MariaDb => MYSQL_TYPES,
         EngineKind::Postgres | EngineKind::Kingbase => POSTGRES_TYPES,
         EngineKind::Sqlite => SQLITE_TYPES,
+        EngineKind::Oracle => ORACLE_TYPES,
     }
 }
 
@@ -483,6 +500,15 @@ pub fn type_length_spec(engine: EngineKind, data_type: &str) -> LengthSpec {
     }
     let typ = normalize_type_name(raw).to_ascii_lowercase();
     let known_with_length = match engine {
+        EngineKind::Oracle => match typ.as_str() {
+            "char" | "varchar2" | "nchar" | "nvarchar2" | "raw" => Some(LengthSpec::CharLen),
+            "number" | "float" => Some(LengthSpec::PrecisionScale),
+            "timestamp"
+            | "timestamptz"
+            | "timestamp with time zone"
+            | "timestamp with local time zone" => Some(LengthSpec::FractionalSeconds { max: 9 }),
+            _ => None,
+        },
         EngineKind::Mysql | EngineKind::MariaDb => match typ.as_str() {
             "char" | "varchar" | "nvarchar" | "binary" | "varbinary" => Some(LengthSpec::CharLen),
             "bit" => Some(LengthSpec::BitLen),
@@ -593,6 +619,10 @@ pub fn type_accepts_length(engine: EngineKind, data_type: &str) -> bool {
 pub fn type_is_numeric(engine: EngineKind, data_type: &str) -> bool {
     let typ = normalize_type_name(data_type).to_ascii_lowercase();
     match engine {
+        EngineKind::Oracle => matches!(
+            typ.as_str(),
+            "number" | "float" | "binary_float" | "binary_double"
+        ),
         EngineKind::Mysql | EngineKind::MariaDb => matches!(
             typ.as_str(),
             "tinyint"
@@ -642,6 +672,10 @@ pub fn type_is_numeric(engine: EngineKind, data_type: &str) -> bool {
 pub fn type_is_string(engine: EngineKind, data_type: &str) -> bool {
     let typ = normalize_type_name(data_type).to_ascii_lowercase();
     match engine {
+        EngineKind::Oracle => matches!(
+            typ.as_str(),
+            "char" | "nchar" | "varchar2" | "nvarchar2" | "clob" | "nclob"
+        ),
         EngineKind::Mysql | EngineKind::MariaDb => matches!(
             typ.as_str(),
             "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set"
@@ -669,12 +703,14 @@ pub fn type_accepts_collation(engine: EngineKind, data_type: &str) -> bool {
         EngineKind::Mysql | EngineKind::MariaDb => type_is_string(engine, data_type),
         EngineKind::Postgres | EngineKind::Kingbase => type_is_string(engine, data_type),
         EngineKind::Sqlite => true,
+        EngineKind::Oracle => false,
     }
 }
 
 pub fn type_accepts_auto_increment(engine: EngineKind, data_type: &str) -> bool {
     let typ = normalize_type_name(data_type).to_ascii_lowercase();
     match engine {
+        EngineKind::Oracle => false,
         EngineKind::Mysql | EngineKind::MariaDb => {
             matches!(
                 typ.as_str(),
@@ -831,11 +867,20 @@ pub struct ColumnSpec {
 impl ColumnSpec {
     pub fn from_meta(engine: EngineKind, col: &ColumnMeta) -> Self {
         let parsed = parse_type_spec(&col.full_type);
-        let mut data_type = if parsed.name.is_empty() {
-            canonicalize_type_name(&col.data_type)
-        } else {
-            parsed.name
-        };
+        let mut data_type =
+            if engine == EngineKind::Oracle && col.full_type.starts_with("TIMESTAMP") {
+                if col.full_type.ends_with(" WITH LOCAL TIME ZONE") {
+                    "TIMESTAMP WITH LOCAL TIME ZONE".into()
+                } else if col.full_type.ends_with(" WITH TIME ZONE") {
+                    "TIMESTAMP WITH TIME ZONE".into()
+                } else {
+                    parsed.name
+                }
+            } else if parsed.name.is_empty() {
+                canonicalize_type_name(&col.data_type)
+            } else {
+                parsed.name
+            };
         // Keep typmod from metadata when full_type had none (common for PostgreSQL).
         let mut length = parsed.length;
         if length.is_none() {
@@ -1256,6 +1301,25 @@ const SQLITE_TYPES: &[&str] = &[
 pub fn length_placeholder_for(engine: EngineKind, data_type: &str) -> &'static str {
     type_length_spec(engine, data_type).placeholder()
 }
+
+const ORACLE_TYPES: &[&str] = &[
+    "VARCHAR2",
+    "CHAR",
+    "NCHAR",
+    "NVARCHAR2",
+    "NUMBER",
+    "FLOAT",
+    "BINARY_FLOAT",
+    "BINARY_DOUBLE",
+    "DATE",
+    "TIMESTAMP",
+    "TIMESTAMP WITH TIME ZONE",
+    "TIMESTAMP WITH LOCAL TIME ZONE",
+    "RAW",
+    "CLOB",
+    "NCLOB",
+    "BLOB",
+];
 
 pub fn length_placeholder(data_type: &str) -> &'static str {
     length_placeholder_for(EngineKind::Mysql, data_type)

@@ -1,16 +1,16 @@
-use ace_core::{AceError, AceResult, ConnectionInfo, EngineKind};
+use ace_core::{AceError, AceResult, ConnectionInfo, EngineKind, Value};
 use ace_driver::dialect::{Dialect, PostgresDialect};
 use ace_driver::meta::*;
 use ace_driver::query::{CancelToken, QueryOptions};
 use ace_driver::result::{QueryResult, ResultColumn, StreamingQueryResult};
-use ace_driver::Connection;
+use ace_driver::{require_one_affected_row, BatchError, BatchWriter, BoundStatement, Connection};
 use async_trait::async_trait;
-use futures::stream;
+use futures::{stream, TryStreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Mutex;
-use tokio_postgres::{Client, Config, NoTls};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio_postgres::{types::ToSql, Client, Config, NoTls, Statement};
 use uuid::Uuid;
 
 use crate::decode::{cell_text, process_info_from_row, read_cell, row_values};
@@ -36,10 +36,106 @@ fn map_pg_error(context: &'static str, e: tokio_postgres::Error) -> AceError {
     }
 }
 
+async fn read_query(
+    client: &Client,
+    statement: &Statement,
+    params: &[&(dyn ToSql + Sync)],
+    max_rows: Option<usize>,
+) -> Result<(Vec<ResultColumn>, Vec<ace_driver::Row>, u64), tokio_postgres::Error> {
+    let columns: Vec<_> = statement
+        .columns()
+        .iter()
+        .map(|column| ResultColumn {
+            name: column.name().to_string(),
+            table: None,
+            database: None,
+            data_type: format!("{:?}", column.type_()),
+            nullable: true,
+            primary_key: false,
+            org_name: None,
+        })
+        .collect();
+    let stream = client.query_raw(statement, params.iter().copied()).await?;
+    tokio::pin!(stream);
+    let mut rows = Vec::new();
+    while let Some(row) = stream.try_next().await? {
+        if max_rows.is_none_or(|limit| rows.len() < limit) {
+            rows.push(row_values(&row));
+        }
+    }
+    let affected = if columns.is_empty() {
+        stream.rows_affected().unwrap_or_default()
+    } else {
+        0
+    };
+    Ok((columns, rows, affected))
+}
+
+async fn cancellable_pg<T>(
+    interrupt: tokio_postgres::CancelToken,
+    work: impl std::future::Future<Output = Result<T, tokio_postgres::Error>>,
+    cancel: &CancelToken,
+) -> AceResult<T> {
+    if cancel.is_cancelled() {
+        return Err(AceError::Cancelled);
+    }
+    tokio::pin!(work);
+    let result = tokio::select! {
+        biased;
+        result = &mut work => result,
+        () = cancel.cancelled() => {
+            // 等执行端和中断请求结束后，才释放客户端锁。
+            let (result, _) = tokio::join!(&mut work, interrupt.cancel_query(NoTls));
+            result
+        }
+    };
+    match result {
+        Err(error)
+            if cancel.is_cancelled()
+                && error.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED) =>
+        {
+            Err(AceError::Cancelled)
+        }
+        other => other.map_err(|error| map_pg_error("Execute query", error)),
+    }
+}
+
+/// 参数统一以文本协议传输；SQL 端用显式 CAST 决定目标类型。
+fn text_params(values: &[Value]) -> AceResult<Vec<Option<String>>> {
+    values
+        .iter()
+        .map(|value| {
+            Ok(match value {
+                Value::Null => None,
+                Value::String(text) => Some(text.clone()),
+                Value::Bool(value) => Some(value.to_string()),
+                Value::I64(value) => Some(value.to_string()),
+                Value::U64(value) => Some(value.to_string()),
+                Value::F64(value) if value.is_finite() => Some(value.to_string()),
+                Value::F64(_) => return Err(AceError::msg("Non-finite PostgreSQL parameter")),
+                Value::Bytes(bytes) => {
+                    Some(bytes.iter().fold("\\x".to_owned(), |mut text, byte| {
+                        text.push_str(&format!("{byte:02x}"));
+                        text
+                    }))
+                }
+                Value::Date(date) => Some(date.format("%Y-%m-%d").to_string()),
+                Value::Time(time) => Some(time.format("%H:%M:%S%.f").to_string()),
+                Value::DateTime(value) => Some(value.format("%Y-%m-%d %H:%M:%S%.f").to_string()),
+                Value::Json(json) => Some(json.to_string()),
+            })
+        })
+        .collect()
+}
+
+fn param_refs(values: &[Option<String>]) -> Vec<&(dyn ToSql + Sync)> {
+    values.iter().map(|value| value as _).collect()
+}
+
 pub struct PostgresConnection {
     id: Uuid,
     info: ConnectionInfo,
-    client: Mutex<Client>,
+    client: Arc<Mutex<Client>>,
     dialect: Arc<dyn Dialect>,
     /// Cached `pg_backend_pid()` so self-cancel can target this session.
     backend_pid: u32,
@@ -93,7 +189,7 @@ impl PostgresConnection {
         Ok(Self {
             id: Uuid::new_v4(),
             info: info.clone(),
-            client: Mutex::new(client),
+            client: Arc::new(Mutex::new(client)),
             dialect: Arc::new(PostgresDialect::new(info.engine)),
             backend_pid,
             pg_cancel,
@@ -416,45 +512,37 @@ impl Connection for PostgresConnection {
         options: QueryOptions,
         cancel: CancelToken,
     ) -> AceResult<QueryResult> {
+        self.execute_bound(sql, &[], options, cancel).await
+    }
+
+    async fn execute_bound(
+        &self,
+        sql: &str,
+        values: &[Value],
+        options: QueryOptions,
+        cancel: CancelToken,
+    ) -> AceResult<QueryResult> {
         if cancel.is_cancelled() {
             return Err(AceError::Cancelled);
         }
+        let text = text_params(values)?;
+        let params = param_refs(&text);
         let started = Instant::now();
-        let client = self.client.lock().await;
-        if cancel.is_cancelled() {
-            return Err(AceError::Cancelled);
-        }
-        let rows = client.query(sql, &[]).await.map_err(|e| {
-            if cancel.is_cancelled() {
-                AceError::Cancelled
-            } else {
-                map_pg_error("execute", e)
-            }
-        })?;
-        let columns = if let Some(first) = rows.first() {
-            (0..first.columns().len())
-                .map(|i| {
-                    let col = &first.columns()[i];
-                    ResultColumn {
-                        name: col.name().to_string(),
-                        table: None,
-                        database: None,
-                        data_type: format!("{:?}", col.type_()),
-                        nullable: true,
-                        primary_key: false,
-                        org_name: None,
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
+        let client = tokio::select! {
+            client = self.client.lock() => client,
+            () = cancel.cancelled() => return Err(AceError::Cancelled),
         };
-        let max = options.max_rows.unwrap_or(usize::MAX);
-        let data: Vec<_> = rows.iter().take(max).map(row_values).collect();
+        let statement = cancellable_pg(client.cancel_token(), client.prepare(sql), &cancel).await?;
+        let (columns, rows, affected_rows) = cancellable_pg(
+            client.cancel_token(),
+            read_query(&client, &statement, &params, options.max_rows),
+            &cancel,
+        )
+        .await?;
         Ok(QueryResult {
             columns,
-            rows: data,
-            affected_rows: 0,
+            rows,
+            affected_rows,
             last_insert_id: None,
             warnings: 0,
             info: String::new(),
@@ -462,17 +550,37 @@ impl Connection for PostgresConnection {
         })
     }
 
-    async fn execute_bound(&self, sql: &str, values: &[ace_core::Value]) -> AceResult<u64> {
-        use tokio_postgres::types::ToSql;
-        // The sync projection uses PostgreSQL's text output and explicit input casts.
-        let text = values.iter().map(|value| match value {
-            ace_core::Value::Null => Ok(None),
-            ace_core::Value::String(s) => Ok(Some(s.as_str())),
-            _ => Err(AceError::msg("Expected a PostgreSQL text parameter")),
-        }).collect::<AceResult<Vec<_>>>()?;
-        let params: Vec<&(dyn ToSql + Sync)> = text.iter().map(|v| v as _).collect();
-        self.client.lock().await.execute(sql, &params).await
-            .map_err(|e| map_pg_error("bound write", e))
+    async fn begin_batch_writer(&self) -> AceResult<Box<dyn BatchWriter + '_>> {
+        let client = self.client.clone().lock_owned().await;
+        client
+            .batch_execute("BEGIN")
+            .await
+            .map_err(|error| map_pg_error("Begin transaction", error))?;
+        Ok(Box::new(PostgresBatchWriter {
+            client: Some(client),
+            prepared: HashMap::new(),
+        }))
+    }
+
+    async fn execute_ddl_transaction(&self, statements: &[String]) -> AceResult<()> {
+        let mut client = self.client.lock().await;
+        let transaction = client
+            .transaction()
+            .await
+            .map_err(|error| map_pg_error("Begin DDL transaction", error))?;
+        for sql in statements {
+            if let Err(error) = transaction.execute(sql.as_str(), &[]).await {
+                transaction
+                    .rollback()
+                    .await
+                    .map_err(|error| map_pg_error("Roll back DDL transaction", error))?;
+                return Err(map_pg_error("Execute DDL", error));
+            }
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| map_pg_error("Commit DDL transaction", error))
     }
 
     async fn stream_query(
@@ -589,5 +697,120 @@ impl Connection for PostgresConnection {
                 max_user_connections: None,
             })
             .collect())
+    }
+}
+
+/// 事务期间独占客户端；未结束即被丢弃时，锁随 ROLLBACK 交给后台任务，回滚完才释放。
+struct PostgresBatchWriter {
+    client: Option<OwnedMutexGuard<Client>>,
+    prepared: HashMap<String, Statement>,
+}
+
+impl PostgresBatchWriter {
+    /// 结束事务并释放客户端。
+    async fn finish(&mut self, sql: &str, action: &'static str) -> AceResult<()> {
+        match self.client.take() {
+            Some(client) => client
+                .batch_execute(sql)
+                .await
+                .map_err(|error| map_pg_error(action, error)),
+            None => Ok(()),
+        }
+    }
+
+    async fn apply_statements(
+        &mut self,
+        statements: &[BoundStatement],
+        cancel: &CancelToken,
+    ) -> Result<(), (Option<usize>, AceError)> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| (None, ace_driver::transaction_ended()))?;
+        for (index, statement) in statements.iter().enumerate() {
+            let step = async {
+                let text = text_params(&statement.params)?;
+                if !self.prepared.contains_key(&statement.sql) {
+                    let ready = cancellable_pg(
+                        client.cancel_token(),
+                        client.prepare(&statement.sql),
+                        cancel,
+                    )
+                    .await?;
+                    self.prepared.insert(statement.sql.clone(), ready);
+                }
+                let affected = cancellable_pg(
+                    client.cancel_token(),
+                    client.execute(&self.prepared[&statement.sql], &param_refs(&text)),
+                    cancel,
+                )
+                .await?;
+                require_one_affected_row(affected)
+            };
+            step.await.map_err(|error| (Some(index), error))?;
+        }
+        if cancel.is_cancelled() {
+            return Err((None, AceError::Cancelled));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl BatchWriter for PostgresBatchWriter {
+    async fn apply(
+        &mut self,
+        statements: &[BoundStatement],
+        cancel: CancelToken,
+    ) -> Result<(), BatchError> {
+        let Err((statement_index, error)) = self.apply_statements(statements, &cancel).await else {
+            return Ok(());
+        };
+        // 回滚失败时保留原始错误，并标记结果未知。
+        let outcome_unknown = self
+            .finish("ROLLBACK", "Roll back transaction")
+            .await
+            .is_err();
+        Err(BatchError {
+            statement_index,
+            error,
+            outcome_unknown,
+        })
+    }
+
+    async fn checkpoint(&mut self) -> Result<(), BatchError> {
+        let client = self.client.as_ref().ok_or_else(BatchError::ended)?;
+        let Err(error) = client.batch_execute("COMMIT; BEGIN").await else {
+            return Ok(());
+        };
+        let error = map_pg_error("Commit transaction", error);
+        let _ = self.finish("ROLLBACK", "Roll back transaction").await;
+        Err(BatchError::unknown(error))
+    }
+
+    async fn commit(mut self: Box<Self>) -> Result<(), BatchError> {
+        if self.client.is_none() {
+            return Err(BatchError::ended());
+        }
+        self.finish("COMMIT", "Commit transaction")
+            .await
+            .map_err(BatchError::unknown)
+    }
+
+    async fn rollback(mut self: Box<Self>) -> AceResult<()> {
+        self.finish("ROLLBACK", "Roll back transaction").await
+    }
+}
+
+impl Drop for PostgresBatchWriter {
+    /// 没有 runtime 时连接任务也已停止，连接断开后服务端自动回滚。
+    fn drop(&mut self) {
+        if let (Some(client), Ok(runtime)) =
+            (self.client.take(), tokio::runtime::Handle::try_current())
+        {
+            runtime.spawn(async move {
+                let _ = client.batch_execute("ROLLBACK").await;
+            });
+        }
     }
 }

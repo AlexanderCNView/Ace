@@ -81,6 +81,9 @@ pub fn query_draft_key(favorite_id: Option<Uuid>, info: &ConnectionInfo) -> Stri
             })
             .unwrap_or(info.host.trim());
         parts.push(format!("file:{}", normalize(path)));
+    } else if info.engine == EngineKind::Oracle {
+        let service = info.database.as_deref().unwrap_or_default();
+        parts.push(format!("service:{service}"));
     } else if let Some(sock) = info
         .socket_path
         .as_deref()
@@ -108,6 +111,7 @@ fn engine_token(engine: EngineKind) -> &'static str {
         EngineKind::MariaDb => "mariadb",
         EngineKind::Postgres => "postgres",
         EngineKind::Kingbase => "kingbase",
+        EngineKind::Oracle => "oracle",
         EngineKind::Sqlite => "sqlite",
     }
 }

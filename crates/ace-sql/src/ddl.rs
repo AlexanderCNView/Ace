@@ -4,8 +4,8 @@
 //! PostgreSQL, and SQLite do not share a hardcoded MySQL-shaped statement.
 
 use crate::schema::{
-    is_mysql_family, optional_value, type_is_numeric, type_length_spec, ColumnSpec,
-    TableCreateSpec, CUSTOM_TYPE_OPTION,
+    data_types, is_mysql_family, optional_value, type_accepts_length, type_is_numeric,
+    type_is_string, type_length_spec, ColumnSpec, TableCreateSpec, CUSTOM_TYPE_OPTION,
 };
 use ace_core::EngineKind;
 
@@ -17,6 +17,7 @@ pub enum UnsupportedDdl {
     DropForeignKey,
     TableComment,
     DropPrimaryKey,
+    EditStructure,
 }
 
 impl UnsupportedDdl {
@@ -28,6 +29,7 @@ impl UnsupportedDdl {
             Self::DropForeignKey => "dropping a foreign key",
             Self::TableComment => "table comments",
             Self::DropPrimaryKey => "dropping a primary key",
+            Self::EditStructure => "editing structure in the graphical workspace",
         }
     }
 }
@@ -37,6 +39,8 @@ pub enum DdlError {
     EmptyName,
     EmptyType,
     SqliteAlterUnsupported,
+    OracleColumnEditUnsupported,
+    OracleColumnEditRequiresSeparateChanges,
     Unsupported {
         engine: EngineKind,
         operation: UnsupportedDdl,
@@ -51,6 +55,13 @@ impl std::fmt::Display for DdlError {
             Self::SqliteAlterUnsupported => write!(
                 f,
                 "SQLite cannot change an existing column's type or constraints"
+            ),
+            Self::OracleColumnEditUnsupported => {
+                write!(f, "This Oracle column change is unsupported")
+            }
+            Self::OracleColumnEditRequiresSeparateChanges => write!(
+                f,
+                "Apply Oracle column renames, definition changes, and comments separately"
             ),
             Self::Unsupported { engine, operation } => {
                 write!(
@@ -74,6 +85,7 @@ pub fn create_table_sqls(spec: &TableCreateSpec) -> Result<Vec<String>, DdlError
     let id = quote_ident(spec.engine_kind, "id");
     let mut sqls = Vec::new();
     match spec.engine_kind {
+        EngineKind::Oracle => return Err(oracle_structure_unsupported()),
         EngineKind::Mysql | EngineKind::MariaDb => {
             let mut sql = format!(
                 "CREATE TABLE {table} (\n  {id} BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY ({id})\n)"
@@ -121,6 +133,9 @@ pub fn add_column_sqls(
     table: &str,
     col: &ColumnSpec,
 ) -> Result<Vec<String>, DdlError> {
+    if engine == EngineKind::Oracle {
+        return Err(oracle_structure_unsupported());
+    }
     validate_column(col)?;
     let table_sql = qualify(engine, database, table);
     let mut sqls = vec![format!(
@@ -151,6 +166,7 @@ pub fn change_column_sqls(
 ) -> Result<Vec<String>, DdlError> {
     validate_column(col)?;
     match engine {
+        EngineKind::Oracle => oracle_change_column(database, table, old_name, old, col),
         EngineKind::Mysql | EngineKind::MariaDb => {
             Ok(vec![mysql_change_column(database, table, old_name, col)])
         }
@@ -158,6 +174,13 @@ pub fn change_column_sqls(
             Ok(postgres_change_column(database, table, old_name, old, col))
         }
         EngineKind::Sqlite => sqlite_change_column(database, table, old_name, old, col),
+    }
+}
+
+fn oracle_structure_unsupported() -> DdlError {
+    DdlError::Unsupported {
+        engine: EngineKind::Oracle,
+        operation: UnsupportedDdl::EditStructure,
     }
 }
 
@@ -195,6 +218,12 @@ fn postgres_change_column(
         old_name
     };
     let ident = quote_ident(engine, current_name);
+    let text_to_number = old.is_some_and(|o| type_is_string(engine, &o.data_type))
+        && type_is_numeric(engine, &col.data_type)
+        && !is_serial_type(&col.data_type);
+    let old_default = old.and_then(|o| o.default.clone());
+    let cast_default = optional_value(old_default.as_deref());
+    let drop_default_for_cast = text_to_number && cast_default.is_some();
 
     let type_changed = old
         .map(|o| {
@@ -203,14 +232,35 @@ fn postgres_change_column(
         })
         .unwrap_or(true);
     if type_changed {
-        let mut typ = format_data_type(engine, col);
-        if let Some(collation) = optional_value(col.collation.as_deref()) {
-            typ.push_str(" COLLATE ");
-            typ.push_str(&quote_ident(engine, &collation));
+        if text_to_number {
+            let mut target = col.clone();
+            if !type_accepts_length(engine, &target.data_type) {
+                target.length = None;
+            }
+            let target = format_data_type(engine, &target);
+            if drop_default_for_cast {
+                sqls.push(format!(
+                    "ALTER TABLE {table_sql} ALTER COLUMN {ident} DROP DEFAULT"
+                ));
+            }
+            sqls.push(format!(
+                "ALTER TABLE {table_sql} ALTER COLUMN {ident} TYPE {target} USING CAST({ident} AS {target})"
+            ));
+            if let Some(default) = cast_default.as_ref().filter(|_| old_default == col.default) {
+                sqls.push(format!(
+                    "ALTER TABLE {table_sql} ALTER COLUMN {ident} SET DEFAULT CAST(({default}) AS {target})"
+                ));
+            }
+        } else {
+            let mut typ = format_data_type(engine, col);
+            if let Some(collation) = optional_value(col.collation.as_deref()) {
+                typ.push_str(" COLLATE ");
+                typ.push_str(&quote_ident(engine, &collation));
+            }
+            sqls.push(format!(
+                "ALTER TABLE {table_sql} ALTER COLUMN {ident} TYPE {typ}"
+            ));
         }
-        sqls.push(format!(
-            "ALTER TABLE {table_sql} ALTER COLUMN {ident} TYPE {typ}"
-        ));
     }
 
     let old_nullable = old.map(|o| o.nullable).unwrap_or(!col.nullable);
@@ -226,16 +276,16 @@ fn postgres_change_column(
         }
     }
 
-    let old_default = old.and_then(|o| o.default.clone());
     if old_default != col.default {
         match optional_value(col.default.as_deref()) {
             Some(d) => sqls.push(format!(
                 "ALTER TABLE {table_sql} ALTER COLUMN {ident} SET DEFAULT {}",
                 format_default(engine, &d, &col.data_type)
             )),
-            None => sqls.push(format!(
+            None if !drop_default_for_cast => sqls.push(format!(
                 "ALTER TABLE {table_sql} ALTER COLUMN {ident} DROP DEFAULT"
             )),
+            None => {}
         }
     }
 
@@ -264,6 +314,121 @@ fn postgres_change_column(
         ));
     }
     sqls
+}
+
+fn oracle_change_column(
+    schema: &str,
+    table: &str,
+    old_name: &str,
+    old: Option<&ColumnSpec>,
+    col: &ColumnSpec,
+) -> Result<Vec<String>, DdlError> {
+    let Some(old) = old else {
+        return Err(DdlError::OracleColumnEditUnsupported);
+    };
+    if optional_value(old.default.as_deref()) != optional_value(col.default.as_deref())
+        || old.auto_increment != col.auto_increment
+        || old.primary_key != col.primary_key
+        || old.charset != col.charset
+        || old.collation != col.collation
+        || old.unsigned != col.unsigned
+        || old.zerofill != col.zerofill
+        || old.on_update_current_timestamp != col.on_update_current_timestamp
+    {
+        return Err(DdlError::OracleColumnEditUnsupported);
+    }
+
+    let engine = EngineKind::Oracle;
+    let table_sql = qualify(engine, schema, table);
+    let ident = quote_ident(engine, old_name);
+    let rename = old_name != col.name;
+    let mut definition = Vec::new();
+    if !format_data_type(engine, old).eq_ignore_ascii_case(&format_data_type(engine, col)) {
+        definition.push(oracle_column_type(col).ok_or(DdlError::OracleColumnEditUnsupported)?);
+    }
+    if old.nullable != col.nullable {
+        definition.push(if col.nullable { "NULL" } else { "NOT NULL" }.into());
+    }
+    let comment = optional_value(col.comment.as_deref());
+    let comment_changed = optional_value(old.comment.as_deref()) != comment;
+    if usize::from(rename) + usize::from(!definition.is_empty()) + usize::from(comment_changed) > 1
+    {
+        return Err(DdlError::OracleColumnEditRequiresSeparateChanges);
+    }
+    if rename {
+        let new_ident = quote_ident(engine, &col.name);
+        return Ok(vec![format!(
+            "ALTER TABLE {table_sql} RENAME COLUMN {ident} TO {new_ident}"
+        )]);
+    }
+    if !definition.is_empty() {
+        return Ok(vec![format!(
+            "ALTER TABLE {table_sql} MODIFY ({ident} {})",
+            definition.join(" ")
+        )]);
+    }
+    if comment_changed {
+        return Ok(vec![comment_on_column_sql(
+            engine,
+            schema,
+            table,
+            old_name,
+            comment.as_deref().unwrap_or(""),
+        )]);
+    }
+    Ok(Vec::new())
+}
+
+fn oracle_column_type(col: &ColumnSpec) -> Option<String> {
+    let raw = col.data_type.trim().to_ascii_uppercase();
+    let length = optional_value(col.length.as_deref());
+    let (base, modifier) = match raw.split_once('(') {
+        Some((head, tail)) if length.is_none() => {
+            let (inside, suffix) = tail.split_once(')')?;
+            let base = format!("{head} {suffix}")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            (base, Some(inside.trim().to_string()))
+        }
+        Some(_) => return None,
+        None => (raw, length),
+    };
+    if !data_types(EngineKind::Oracle).contains(&base.as_str()) {
+        return None;
+    }
+    let Some(modifier) = modifier else {
+        return (!matches!(base.as_str(), "VARCHAR2" | "NVARCHAR2" | "RAW")).then_some(base);
+    };
+    let modifier = modifier.to_ascii_uppercase();
+    let positive = |value: &str| {
+        value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u32>().is_ok_and(|n| n > 0)
+    };
+    let valid = match base.as_str() {
+        "VARCHAR2" | "CHAR" => {
+            let mut words = modifier.split_whitespace();
+            words.next().is_some_and(positive)
+                && matches!(words.next(), None | Some("CHAR" | "BYTE"))
+                && words.next().is_none()
+        }
+        "NCHAR" | "NVARCHAR2" | "RAW" | "FLOAT" => positive(&modifier),
+        "NUMBER" => match modifier.split_once(',') {
+            Some((precision, scale)) => {
+                (precision.trim() == "*" || positive(precision.trim()))
+                    && scale.trim().parse::<i32>().is_ok()
+            }
+            None => positive(&modifier),
+        },
+        _ if base.starts_with("TIMESTAMP") => matches!(modifier.as_bytes(), [b'0'..=b'9']),
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    Some(match base.strip_prefix("TIMESTAMP") {
+        Some(suffix) => format!("TIMESTAMP({modifier}){suffix}"),
+        None => format!("{base}({modifier})"),
+    })
 }
 
 fn sqlite_change_column(
@@ -319,7 +484,7 @@ fn comment_on_column_sql(
         "COMMENT ON COLUMN {}.{} IS {}",
         qualify(engine, database, table),
         quote_ident(engine, column),
-        if comment.is_empty() {
+        if comment.is_empty() && engine != EngineKind::Oracle {
             "NULL".into()
         } else {
             quote_string(engine, comment)
@@ -549,6 +714,7 @@ pub fn add_index_sql(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = match engine {
+        EngineKind::Oracle => return Err(oracle_structure_unsupported()),
         EngineKind::Mysql | EngineKind::MariaDb => {
             let kind = if unique { "UNIQUE INDEX" } else { "INDEX" };
             format!(
@@ -582,6 +748,7 @@ pub fn drop_index_sql(
     }
     let table_name = qualify(engine, schema, table);
     let sql = match engine {
+        EngineKind::Oracle => return Err(oracle_structure_unsupported()),
         EngineKind::Mysql | EngineKind::MariaDb => {
             if primary || name == "PRIMARY" {
                 format!("ALTER TABLE {table_name} DROP PRIMARY KEY")
@@ -629,7 +796,7 @@ pub fn add_foreign_key_sql(
     if name.trim().is_empty() {
         return Err(DdlError::EmptyName);
     }
-    if engine == EngineKind::Sqlite {
+    if matches!(engine, EngineKind::Sqlite | EngineKind::Oracle) {
         return Err(DdlError::Unsupported {
             engine,
             operation: UnsupportedDdl::AddForeignKey,
@@ -671,6 +838,7 @@ pub fn create_trigger_sql(
     let timing = timing.trim();
     let event = event.trim();
     let sql = match engine {
+        EngineKind::Oracle => return Err(oracle_structure_unsupported()),
         EngineKind::Mysql | EngineKind::MariaDb => format!(
             "CREATE TRIGGER {} {} {} ON {} FOR EACH ROW {}",
             qualify(engine, schema, name),
@@ -706,11 +874,13 @@ pub fn rename_table_sql(engine: EngineKind, schema: &str, from: &str, to: &str) 
             qualify(engine, schema, from),
             qualify(engine, schema, to)
         ),
-        EngineKind::Postgres | EngineKind::Kingbase | EngineKind::Sqlite => format!(
-            "ALTER TABLE {} RENAME TO {}",
-            qualify(engine, schema, from),
-            quote_ident(engine, to)
-        ),
+        EngineKind::Postgres | EngineKind::Kingbase | EngineKind::Sqlite | EngineKind::Oracle => {
+            format!(
+                "ALTER TABLE {} RENAME TO {}",
+                qualify(engine, schema, from),
+                quote_ident(engine, to)
+            )
+        }
     }
 }
 
@@ -752,7 +922,7 @@ pub fn create_database_sql(
             }
             Ok(sql)
         }
-        EngineKind::Sqlite => Err(DdlError::Unsupported {
+        EngineKind::Sqlite | EngineKind::Oracle => Err(DdlError::Unsupported {
             engine,
             operation: UnsupportedDdl::CreateDatabase,
         }),
@@ -763,7 +933,7 @@ pub fn drop_database_sql(engine: EngineKind, name: &str) -> Result<String, DdlEr
     if name.trim().is_empty() {
         return Err(DdlError::EmptyName);
     }
-    if engine == EngineKind::Sqlite {
+    if matches!(engine, EngineKind::Sqlite | EngineKind::Oracle) {
         return Err(DdlError::Unsupported {
             engine,
             operation: UnsupportedDdl::DropDatabase,
@@ -859,6 +1029,7 @@ pub fn duplicate_table_sqls(
     let mut sqls = Vec::new();
     let mut content_already_copied = false;
     match engine {
+        EngineKind::Oracle => return Err(oracle_structure_unsupported()),
         EngineKind::Mysql | EngineKind::MariaDb => {
             sqls.push(format!("CREATE TABLE {dest} LIKE {src}"));
         }
@@ -966,7 +1137,7 @@ pub fn drop_foreign_key_sql(
             operation: UnsupportedDdl::DropForeignKey,
         });
     }
-    let keyword = if engine.is_postgres_family() {
+    let keyword = if engine.is_postgres_family() || engine == EngineKind::Oracle {
         "CONSTRAINT"
     } else {
         "FOREIGN KEY"
@@ -980,7 +1151,7 @@ pub fn drop_foreign_key_sql(
 
 pub fn drop_trigger_sql(engine: EngineKind, schema: &str, table: &str, trigger: &str) -> String {
     match engine {
-        EngineKind::Mysql | EngineKind::MariaDb => {
+        EngineKind::Mysql | EngineKind::MariaDb | EngineKind::Oracle => {
             format!("DROP TRIGGER {}", qualify(engine, schema, trigger))
         }
         EngineKind::Postgres | EngineKind::Kingbase => format!(
@@ -1004,7 +1175,7 @@ pub fn alter_table_comment_sql(
             qualify(engine, schema, table),
             quote_string(engine, comment)
         )),
-        EngineKind::Postgres | EngineKind::Kingbase => Ok(format!(
+        EngineKind::Postgres | EngineKind::Kingbase | EngineKind::Oracle => Ok(format!(
             "COMMENT ON TABLE {} IS {}",
             qualify(engine, schema, table),
             quote_string(engine, comment)
@@ -1227,7 +1398,8 @@ mod tests {
             nullable: true,
             ..ColumnSpec::default()
         };
-        let vec_sql = &add_column_sqls(EngineKind::Postgres, "public", "test", &vec_col).unwrap()[0];
+        let vec_sql =
+            &add_column_sqls(EngineKind::Postgres, "public", "test", &vec_col).unwrap()[0];
         assert!(vec_sql.contains("VECTOR(1536)"));
         // Already-parenthesized custom type must not get doubled.
         let paren_col = ColumnSpec {
@@ -1248,7 +1420,8 @@ mod tests {
             nullable: true,
             ..ColumnSpec::default()
         };
-        let int_sql = &add_column_sqls(EngineKind::Postgres, "public", "test", &int_col).unwrap()[0];
+        let int_sql =
+            &add_column_sqls(EngineKind::Postgres, "public", "test", &int_col).unwrap()[0];
         assert!(int_sql.ends_with("INTEGER"));
         assert_eq!(
             sqls[1],
@@ -1367,6 +1540,134 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, DdlError::SqliteAlterUnsupported);
+    }
+
+    #[test]
+    fn postgres_family_casts_text_rows_and_restores_numeric_default() {
+        let old = ColumnSpec {
+            name: "event_type".into(),
+            data_type: "VARCHAR".into(),
+            length: Some("255".into()),
+            collation: Some("C".into()),
+            nullable: true,
+            default: Some("'7'::character varying".into()),
+            ..ColumnSpec::default()
+        };
+        let mut new = ColumnSpec {
+            data_type: "INTEGER".into(),
+            ..old.clone()
+        };
+        for engine in [EngineKind::Postgres, EngineKind::Kingbase] {
+            assert_eq!(
+                change_column_sqls(engine, "public", "items", "event_type", Some(&old), &new)
+                    .unwrap(),
+                [
+                    "ALTER TABLE \"public\".\"items\" ALTER COLUMN \"event_type\" DROP DEFAULT",
+                    "ALTER TABLE \"public\".\"items\" ALTER COLUMN \"event_type\" TYPE INTEGER USING CAST(\"event_type\" AS INTEGER)",
+                    "ALTER TABLE \"public\".\"items\" ALTER COLUMN \"event_type\" SET DEFAULT CAST(('7'::character varying) AS INTEGER)",
+                ],
+            );
+        }
+        new.default = Some("5".into());
+        let sqls = change_column_sqls(
+            EngineKind::Postgres,
+            "public",
+            "items",
+            "event_type",
+            Some(&old),
+            &new,
+        )
+        .unwrap();
+        assert_eq!(sqls.len(), 3);
+        assert!(sqls[2].ends_with("SET DEFAULT 5"));
+        new.default = None;
+        let sqls = change_column_sqls(
+            EngineKind::Postgres,
+            "public",
+            "items",
+            "event_type",
+            Some(&old),
+            &new,
+        )
+        .unwrap();
+        assert_eq!(sqls.len(), 2);
+        assert!(sqls[0].ends_with("DROP DEFAULT"));
+    }
+
+    #[test]
+    fn oracle_edits_only_changed_attributes_in_one_ddl_statement() {
+        let old = ColumnSpec {
+            name: "Value".into(),
+            data_type: "VARCHAR2".into(),
+            length: Some("100 CHAR".into()),
+            nullable: true,
+            default: Some("'7'".into()),
+            comment: Some("old comment".into()),
+            ..ColumnSpec::default()
+        };
+        let edit = |col: &ColumnSpec| {
+            change_column_sqls(
+                EngineKind::Oracle,
+                "Owner",
+                "Items",
+                "Value",
+                Some(&old),
+                col,
+            )
+        };
+        assert!(edit(&old).unwrap().is_empty());
+        let mut new = ColumnSpec {
+            length: Some("120 CHAR".into()),
+            nullable: false,
+            ..old.clone()
+        };
+        assert_eq!(
+            edit(&new).unwrap(),
+            ["ALTER TABLE \"Owner\".\"Items\" MODIFY (\"Value\" VARCHAR2(120 CHAR) NOT NULL)"]
+        );
+        new.comment = None;
+        assert_eq!(
+            edit(&new),
+            Err(DdlError::OracleColumnEditRequiresSeparateChanges)
+        );
+        new = ColumnSpec {
+            comment: None,
+            ..old.clone()
+        };
+        assert_eq!(
+            edit(&new).unwrap(),
+            ["COMMENT ON COLUMN \"Owner\".\"Items\".\"Value\" IS ''"]
+        );
+        new = ColumnSpec {
+            name: "Renamed\"Value".into(),
+            ..old.clone()
+        };
+        assert_eq!(
+            edit(&new).unwrap(),
+            ["ALTER TABLE \"Owner\".\"Items\" RENAME COLUMN \"Value\" TO \"Renamed\"\"Value\""]
+        );
+        new = ColumnSpec {
+            data_type: "TIMESTAMP WITH TIME ZONE".into(),
+            length: Some("3".into()),
+            ..old.clone()
+        };
+        assert_eq!(
+            edit(&new).unwrap(),
+            ["ALTER TABLE \"Owner\".\"Items\" MODIFY (\"Value\" TIMESTAMP(3) WITH TIME ZONE)"]
+        );
+        new.data_type = "NUMBER(12,2)".into();
+        new.length = None;
+        assert_eq!(
+            edit(&new).unwrap(),
+            ["ALTER TABLE \"Owner\".\"Items\" MODIFY (\"Value\" NUMBER(12,2))"]
+        );
+        new.length = Some("120 CHAR".into());
+        assert_eq!(edit(&new), Err(DdlError::OracleColumnEditUnsupported));
+        new = ColumnSpec {
+            default: None,
+            ..old.clone()
+        };
+        assert_eq!(edit(&new), Err(DdlError::OracleColumnEditUnsupported));
     }
 
     #[test]

@@ -1,16 +1,16 @@
 use crate::convert::{column_meta, row_to_values};
 use crate::meta_queries;
-use ace_core::{AceError, AceResult, ConnectionInfo};
+use ace_core::{AceError, AceResult, ConnectionInfo, Value};
 use ace_driver::dialect::{Dialect, MysqlDialect};
 use ace_driver::meta::*;
 use ace_driver::query::{CancelToken, QueryOptions};
-use ace_driver::result::{QueryResult, StreamingQueryResult};
-use ace_driver::Connection;
+use ace_driver::result::{QueryResult, ResultColumn, StreamingQueryResult};
+use ace_driver::{require_one_affected_row, BatchError, BatchWriter, BoundStatement, Connection};
 use async_trait::async_trait;
 use futures::stream;
 use mysql_async::prelude::*;
-use mysql_async::{Conn, Opts, OptsBuilder, Pool, Row};
-use std::collections::HashMap;
+use mysql_async::{Conn, Opts, OptsBuilder, Params, Pool, Row};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
@@ -76,7 +76,7 @@ impl MysqlConnection {
                 .await;
         }
         if let Some(db) = checkout_database_to_apply(self.remembered_database().as_deref(), false) {
-            conn.query_drop(use_database_sql(&db))
+            conn.query_drop(MysqlDialect.use_database_sql(&db))
                 .await
                 .map_err(|e| AceError::Connection(e.to_string()))?;
         }
@@ -135,7 +135,10 @@ fn build_opts(info: &ConnectionInfo) -> AceResult<Opts> {
     }
 
     if info.use_compression {
-        builder = builder.compression(mysql_async::Compression::fast());
+        // 仍协商压缩协议，服务端返回的结果照常压缩；客户端发送用级别 0 不压缩。
+        // mysql_common（至 0.38.2）的 compress() 在压缩结果比原数据大时会截断数据包，
+        // 服务端报 1157 后客户端永久等待（短多字节文本、二进制参数必现）。上游修复后可恢复 fast()。
+        builder = builder.compression(mysql_async::Compression::none());
     }
 
     if info.ssl.enabled {
@@ -169,14 +172,6 @@ fn expand_tilde(path: &str) -> String {
     path.to_string()
 }
 
-fn quote_ident(name: &str) -> String {
-    format!("`{}`", name.replace('`', "``"))
-}
-
-fn use_database_sql(name: &str) -> String {
-    format!("USE {}", quote_ident(name))
-}
-
 /// `USE` is only required for a freshly checked-out pool connection.
 /// Re-applying it to the existing session would undo an in-script `USE`.
 fn checkout_database_to_apply(current: Option<&str>, has_session: bool) -> Option<String> {
@@ -197,6 +192,106 @@ fn restore_session<T>(slot: &mut Option<T>, conn: T) -> Option<T> {
     } else {
         *slot = Some(conn);
         None
+    }
+}
+
+async fn collect_rows<P: Protocol>(
+    mut query: mysql_async::QueryResult<'_, '_, P>,
+    max_rows: Option<usize>,
+) -> mysql_async::Result<(Vec<ResultColumn>, Vec<ace_driver::Row>)> {
+    let columns = query.columns_ref().iter().map(column_meta).collect();
+    let mut rows = Vec::new();
+    while max_rows.is_none_or(|limit| rows.len() < limit) {
+        let Some(row) = query.next().await? else {
+            break;
+        };
+        rows.push(row_to_values(row));
+    }
+    query.drop_result().await?;
+    Ok((columns, rows))
+}
+
+async fn cancellable_mysql<T>(
+    work: impl std::future::Future<Output = mysql_async::Result<T>>,
+    cancel: &CancelToken,
+    opts: Opts,
+    connection_id: u32,
+) -> AceResult<T> {
+    if cancel.is_cancelled() {
+        return Err(AceError::Cancelled);
+    }
+    tokio::pin!(work);
+    let result = tokio::select! {
+        biased;
+        result = &mut work => result,
+        () = cancel.cancelled() => {
+            let sibling = tokio::select! {
+                biased;
+                result = &mut work => return result.map_err(mysql_query_error),
+                sibling = Conn::new(opts) => sibling,
+            };
+            if let Ok(mut sibling) = sibling {
+                // 两个操作都结束后才归还原连接，避免中断后续查询。
+                let (result, interrupted) = tokio::join!(
+                    &mut work,
+                    sibling.query_drop(format!("KILL QUERY {connection_id}")),
+                );
+                if interrupted.is_ok() {
+                    return Err(AceError::Cancelled);
+                }
+                result
+            } else {
+                work.await
+            }
+        }
+    };
+    match result {
+        Err(mysql_async::Error::Server(error)) if error.code == 1317 && cancel.is_cancelled() => {
+            Err(AceError::Cancelled)
+        }
+        other => other.map_err(mysql_query_error),
+    }
+}
+
+impl MysqlConnection {
+    async fn execute_prepared(
+        &self,
+        sql: &str,
+        params: &[Value],
+        options: QueryOptions,
+        cancel: CancelToken,
+    ) -> AceResult<QueryResult> {
+        if cancel.is_cancelled() {
+            return Err(AceError::Cancelled);
+        }
+        let params = mysql_params(params)?;
+        let started = Instant::now();
+        let mut conn = self.take_conn().await?;
+        let opts = conn.opts().clone();
+        let connection_id = conn.id();
+        self.active_thread_id.store(
+            u64::from(connection_id),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let result = async {
+            let statement =
+                cancellable_mysql(conn.prep(sql), &cancel, opts.clone(), connection_id).await?;
+            let (columns, rows) = cancellable_mysql(
+                async {
+                    collect_rows(conn.exec_iter(&statement, params).await?, options.max_rows).await
+                },
+                &cancel,
+                opts,
+                connection_id,
+            )
+            .await?;
+            Ok(mysql_result(&conn, columns, rows, started))
+        }
+        .await;
+        self.active_thread_id
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.put_conn(conn).await;
+        result
     }
 }
 
@@ -249,7 +344,7 @@ impl Connection for MysqlConnection {
     }
 
     async fn use_database(&self, name: &str) -> AceResult<()> {
-        let sql = use_database_sql(name);
+        let sql = MysqlDialect.use_database_sql(name);
         let mut conn = self.take_conn().await?;
         let result = conn
             .query_drop(&sql)
@@ -330,59 +425,22 @@ impl Connection for MysqlConnection {
         if cancel.is_cancelled() {
             return Err(AceError::Cancelled);
         }
-        let max_rows = options.max_rows;
         let started = Instant::now();
         let mut conn = self.take_conn().await?;
-        if let Some(tid) = connection_id(&mut conn).await {
-            self.active_thread_id
-                .store(tid, std::sync::atomic::Ordering::SeqCst);
-        }
-
-        let result = async {
-            if cancel.is_cancelled() {
-                return Err(AceError::Cancelled);
-            }
-
-            let mut qr = conn
-                .query_iter(sql)
-                .await
-                .map_err(|e| AceError::Query(e.to_string()))?;
-
-            let columns: Vec<_> = qr.columns_ref().iter().map(column_meta).collect();
-            let mut rows = Vec::new();
-            let raw_rows: Vec<Row> = qr
-                .collect()
-                .await
-                .map_err(|e| AceError::Query(e.to_string()))?;
-
-            for row in raw_rows {
-                if cancel.is_cancelled() {
-                    return Err(AceError::Cancelled);
-                }
-                if let Some(max) = max_rows {
-                    if rows.len() >= max {
-                        break;
-                    }
-                }
-                rows.push(row_to_values(row));
-            }
-
-            let affected_rows = conn.affected_rows();
-            let last_insert_id = conn.last_insert_id().filter(|&x| x > 0);
-            let warnings = conn.get_warnings() as u64;
-            let info = conn.info().into_owned();
-
-            Ok(QueryResult {
-                columns,
-                rows,
-                affected_rows,
-                last_insert_id,
-                warnings,
-                info,
-                duration_ms: started.elapsed().as_millis() as u64,
-            })
-        }
-        .await;
+        let opts = conn.opts().clone();
+        let connection_id = conn.id();
+        self.active_thread_id.store(
+            u64::from(connection_id),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let result = cancellable_mysql(
+            async { collect_rows(conn.query_iter(sql).await?, options.max_rows).await },
+            &cancel,
+            opts,
+            connection_id,
+        )
+        .await
+        .map(|(columns, rows)| mysql_result(&conn, columns, rows, started));
 
         self.active_thread_id
             .store(0, std::sync::atomic::Ordering::SeqCst);
@@ -390,24 +448,41 @@ impl Connection for MysqlConnection {
         result
     }
 
-    async fn execute_bound(&self, sql: &str, values: &[ace_core::Value]) -> AceResult<u64> {
-        use ace_core::Value;
-        use mysql_async::Value as Param;
-        let params = values.iter().map(|v| Ok(match v {
-            Value::Null => Param::NULL,
-            Value::String(v) => Param::Bytes(v.as_bytes().to_vec()),
-            Value::Bytes(v) => Param::Bytes(v.clone()),
-            Value::I64(v) => Param::Int(*v),
-            Value::U64(v) => Param::UInt(*v),
-            _ => return Err(AceError::msg("Unsupported MySQL parameter")),
-        })).collect::<AceResult<Vec<_>>>()?;
+    async fn execute_bound(
+        &self,
+        sql: &str,
+        params: &[Value],
+        options: QueryOptions,
+        cancel: CancelToken,
+    ) -> AceResult<QueryResult> {
+        if params.is_empty() {
+            return self.execute(sql, options, cancel).await;
+        }
+        self.execute_prepared(sql, params, options, cancel).await
+    }
+
+    async fn execute_single(
+        &self,
+        sql: &str,
+        options: QueryOptions,
+        cancel: CancelToken,
+    ) -> AceResult<QueryResult> {
+        self.execute_prepared(sql, &[], options, cancel).await
+    }
+    async fn begin_batch_writer(&self) -> AceResult<Box<dyn BatchWriter + '_>> {
         let mut conn = self.take_conn().await?;
-        let result = conn.exec_drop(sql, params).await
-            .map_err(|e| AceError::Query(e.to_string()))
-            .and_then(|_| if conn.get_warnings() == 0 { Ok(conn.affected_rows()) }
-                else { Err(AceError::msg("MySQL reported a conversion warning")) });
-        self.put_conn(conn).await;
-        result
+        // 失败时直接丢弃连接：回到连接池时的重置会结束事务。
+        conn.query_drop("START TRANSACTION")
+            .await
+            .map_err(mysql_query_error)?;
+        let grants = conn.query("SHOW GRANTS").await.map_err(mysql_query_error)?;
+        Ok(Box::new(MysqlBatchWriter {
+            owner: self,
+            conn: Some(conn),
+            grants,
+            checked: BTreeSet::new(),
+            checked_events: BTreeSet::new(),
+        }))
     }
 
     async fn stream_query(
@@ -501,24 +576,279 @@ impl Connection for MysqlConnection {
         if active != 0 {
             return Ok(Some(active));
         }
-        let mut conn = self.take_conn().await?;
-        let result = connection_id(&mut conn).await;
+        let conn = self.take_conn().await?;
+        let id = u64::from(conn.id());
         self.put_conn(conn).await;
-        Ok(result)
+        Ok(Some(id))
     }
 }
 
-async fn connection_id(conn: &mut Conn) -> Option<u64> {
-    let row: Option<Row> = conn.query_first("SELECT CONNECTION_ID()").await.ok()?;
-    row.and_then(|r| {
-        let v = row_to_values(r);
-        match v.first() {
-            Some(ace_core::Value::I64(i)) => Some(*i as u64),
-            Some(ace_core::Value::U64(u)) => Some(*u),
-            Some(ace_core::Value::String(s)) => s.parse().ok(),
-            _ => None,
+fn mysql_result(
+    conn: &Conn,
+    columns: Vec<ResultColumn>,
+    rows: Vec<ace_driver::Row>,
+    started: Instant,
+) -> QueryResult {
+    QueryResult {
+        columns,
+        rows,
+        affected_rows: conn.affected_rows(),
+        last_insert_id: conn.last_insert_id().filter(|id| *id > 0),
+        warnings: conn.get_warnings() as u64,
+        info: conn.info().into_owned(),
+        duration_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+fn mysql_query_error(error: mysql_async::Error) -> AceError {
+    AceError::Query(error.to_string())
+}
+
+fn mysql_params(values: &[Value]) -> AceResult<Params> {
+    use chrono::{Datelike, Timelike};
+    use mysql_async::Value as Native;
+
+    let values = values
+        .iter()
+        .map(|value| {
+            Ok(match value {
+                Value::Null => Native::NULL,
+                Value::Bool(value) => Native::Int(i64::from(*value)),
+                Value::I64(value) => Native::Int(*value),
+                Value::U64(value) => Native::UInt(*value),
+                Value::F64(value) if value.is_finite() => Native::Double(*value),
+                Value::String(value) => Native::Bytes(value.as_bytes().to_vec()),
+                Value::Bytes(value) => Native::Bytes(value.clone()),
+                Value::Json(value) => Native::Bytes(value.to_string().into_bytes()),
+                Value::Date(date) => Native::Date(
+                    u16::try_from(date.year())
+                        .map_err(|_| AceError::Query("Date year is out of range".into()))?,
+                    date.month() as u8,
+                    date.day() as u8,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+                Value::DateTime(date) => Native::Date(
+                    u16::try_from(date.year())
+                        .map_err(|_| AceError::Query("Date year is out of range".into()))?,
+                    date.month() as u8,
+                    date.day() as u8,
+                    date.hour() as u8,
+                    date.minute() as u8,
+                    date.second() as u8,
+                    date.nanosecond() / 1_000,
+                ),
+                Value::Time(time) => Native::Time(
+                    false,
+                    0,
+                    time.hour() as u8,
+                    time.minute() as u8,
+                    time.second() as u8,
+                    time.nanosecond() / 1_000,
+                ),
+                _ => return Err(AceError::Query("Unsupported MySQL bind value".into())),
+            })
+        })
+        .collect::<AceResult<_>>()?;
+    Ok(Params::Positional(values))
+}
+
+/// 写事务独占一个连接，结束后放回会话槽；未结束即被丢弃时连接回到连接池，归还时的重置会回滚事务。
+/// 未结束就被丢弃时连接直接回到连接池；池默认归还即重置（COM_RESET_CONNECTION，
+/// 老版本退化为 COM_CHANGE_USER），事务随之回滚。
+struct MysqlBatchWriter<'a> {
+    owner: &'a MysqlConnection,
+    conn: Option<Conn>,
+    grants: Vec<String>,
+    checked: BTreeSet<(String, String)>,
+    checked_events: BTreeSet<(String, String, String)>,
+}
+
+impl MysqlBatchWriter<'_> {
+    fn conn(&mut self) -> Result<&mut Conn, BatchError> {
+        self.conn.as_mut().ok_or_else(BatchError::ended)
+    }
+
+    /// 结束事务并归还连接；失败时断开连接，结果未知。
+    async fn finish(&mut self, sql: &str) -> Result<(), AceError> {
+        let Some(mut conn) = self.conn.take() else {
+            return Ok(());
+        };
+        match conn.query_drop(sql).await {
+            Ok(()) => {
+                self.owner.put_conn(conn).await;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = conn.disconnect().await;
+                Err(mysql_query_error(error))
+            }
         }
-    })
+    }
+
+    async fn apply_statements(
+        &mut self,
+        statements: &[BoundStatement],
+        cancel: &CancelToken,
+    ) -> Result<(), (Option<usize>, AceError)> {
+        let Self {
+            conn,
+            grants,
+            checked,
+            checked_events,
+            ..
+        } = self;
+        let conn = conn
+            .as_mut()
+            .ok_or_else(|| (None, ace_driver::transaction_ended()))?;
+        for (index, statement) in statements.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err((None, AceError::Cancelled));
+            }
+            let table = (statement.namespace.clone(), statement.table.clone());
+            if !checked.contains(&table) {
+                check_mysql_sync_table(conn, statement, grants)
+                    .await
+                    .map_err(|error| (None, error))?;
+                checked.insert(table.clone());
+            }
+            let event = statement.sql.split_ascii_whitespace().next().unwrap_or("");
+            let event_key = (table.0, table.1, event.to_owned());
+            if !checked_events.contains(&event_key) {
+                check_mysql_sync_event(conn, statement, event)
+                    .await
+                    .map_err(|error| (None, error))?;
+                checked_events.insert(event_key);
+            }
+            let params = mysql_params(&statement.params).map_err(|error| (Some(index), error))?;
+            conn.exec_drop(&statement.sql, params)
+                .await
+                .map_err(|error| (Some(index), mysql_query_error(error)))?;
+            require_one_affected_row(conn.affected_rows()).map_err(|error| (Some(index), error))?;
+        }
+        if cancel.is_cancelled() {
+            return Err((None, AceError::Cancelled));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl BatchWriter for MysqlBatchWriter<'_> {
+    async fn apply(
+        &mut self,
+        statements: &[BoundStatement],
+        cancel: CancelToken,
+    ) -> Result<(), BatchError> {
+        self.conn()?;
+        let Err((statement_index, error)) = self.apply_statements(statements, &cancel).await else {
+            return Ok(());
+        };
+        // 回滚失败时保留原始错误，并标记结果未知。
+        let outcome_unknown = self.finish("ROLLBACK").await.is_err();
+        Err(BatchError {
+            statement_index,
+            error,
+            outcome_unknown,
+        })
+    }
+
+    async fn checkpoint(&mut self) -> Result<(), BatchError> {
+        let result = self.conn()?.query_drop("COMMIT AND CHAIN").await;
+        if let Err(error) = result {
+            if let Some(conn) = self.conn.take() {
+                let _ = conn.disconnect().await;
+            }
+            return Err(BatchError::unknown(mysql_query_error(error)));
+        }
+        Ok(())
+    }
+
+    async fn commit(mut self: Box<Self>) -> Result<(), BatchError> {
+        self.conn()?;
+        self.finish("COMMIT").await.map_err(BatchError::unknown)
+    }
+
+    async fn rollback(mut self: Box<Self>) -> AceResult<()> {
+        self.finish("ROLLBACK").await
+    }
+}
+
+async fn check_mysql_sync_table(
+    conn: &mut Conn,
+    statement: &BoundStatement,
+    grants: &[String],
+) -> AceResult<()> {
+    if !can_inspect_triggers(grants, &statement.namespace, &statement.table) {
+        return Err(AceError::NotSupported(format!(
+            "Cannot verify target triggers for {}.{} with the current privileges",
+            statement.namespace, statement.table
+        )));
+    }
+    let qualified = MysqlDialect.qualified_name(Some(&statement.namespace), &statement.table);
+    conn.query_drop(format!("SELECT 1 FROM {qualified} LIMIT 0"))
+        .await
+        .map_err(mysql_query_error)?;
+    let engine: Option<String> = conn.exec_first(
+        "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+        (&statement.namespace, &statement.table),
+    ).await.map_err(mysql_query_error)?;
+    if !engine.is_some_and(|engine| engine.eq_ignore_ascii_case("InnoDB")) {
+        return Err(AceError::NotSupported(format!(
+            "Target table {qualified} is not InnoDB"
+        )));
+    }
+    Ok(())
+}
+
+async fn check_mysql_sync_event(
+    conn: &mut Conn,
+    statement: &BoundStatement,
+    event: &str,
+) -> AceResult<()> {
+    let trigger: Option<String> = conn.exec_first(
+        "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE EVENT_OBJECT_SCHEMA = ? AND EVENT_OBJECT_TABLE = ? AND EVENT_MANIPULATION = ? LIMIT 1",
+        (&statement.namespace, &statement.table, event),
+    ).await.map_err(mysql_query_error)?;
+    if trigger.is_some() {
+        return Err(AceError::NotSupported(
+            "Target operation would fire a trigger".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn can_inspect_triggers(grants: &[String], namespace: &str, table: &str) -> bool {
+    let schema = MysqlDialect.quote_ident(namespace);
+    let table = MysqlDialect.qualified_name(Some(namespace), table);
+    let schema_scope = format!("{schema}.* ");
+    let table_scope = format!("{table} ");
+    let mut permitted = false;
+    for grant in grants {
+        let Some((privileges, scope)) = grant.split_once(" ON ") else {
+            continue;
+        };
+        let Some((verb, privileges)) = privileges.split_once(' ') else {
+            continue;
+        };
+        if !privileges
+            .split(", ")
+            .any(|value| matches!(value, "TRIGGER" | "ALL PRIVILEGES"))
+        {
+            continue;
+        }
+        if scope.starts_with(&schema_scope) || scope.starts_with(&table_scope) {
+            if verb == "REVOKE" {
+                return false;
+            }
+            permitted |= verb == "GRANT";
+        } else if scope.starts_with("*.* ") {
+            permitted |= verb == "GRANT";
+        }
+    }
+    permitted
 }
 
 #[cfg(test)]
@@ -527,8 +857,8 @@ mod tests {
 
     #[test]
     fn use_database_sql_quotes_identifiers() {
-        assert_eq!(use_database_sql("cr-0908"), "USE `cr-0908`");
-        assert_eq!(use_database_sql("a`b"), "USE `a``b`");
+        assert_eq!(MysqlDialect.use_database_sql("cr-0908"), "USE `cr-0908`");
+        assert_eq!(MysqlDialect.use_database_sql("a`b"), "USE `a``b`");
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub enum EngineKind {
     /// KingbaseES in PostgreSQL-compatible mode (wire protocol + pg_catalog).
     /// Oracle-compatible mode is not supported.
     Kingbase,
+    Oracle,
     Sqlite,
 }
 
@@ -22,6 +23,7 @@ impl EngineKind {
             Self::MariaDb => "MariaDB",
             Self::Postgres => "PostgreSQL",
             Self::Kingbase => "KingbaseES",
+            Self::Oracle => "Oracle",
             Self::Sqlite => "SQLite",
         }
     }
@@ -33,6 +35,7 @@ impl EngineKind {
             Self::MariaDb => "mariadb",
             Self::Postgres => "postgres",
             Self::Kingbase => "kingbase",
+            Self::Oracle => "oracle",
             Self::Sqlite => "sqlite",
         }
     }
@@ -47,7 +50,7 @@ impl EngineKind {
         match self {
             Self::Postgres => "postgres",
             Self::Kingbase => "system",
-            Self::Sqlite => "",
+            Self::Oracle | Self::Sqlite => "",
             Self::Mysql | Self::MariaDb => "root",
         }
     }
@@ -94,6 +97,13 @@ impl ConnectionMethod {
             Self::AwsIam,
             Self::Vault,
         ]
+    }
+
+    pub fn for_engine(engine: EngineKind) -> &'static [Self] {
+        match engine {
+            EngineKind::Oracle => &[Self::Tcp, Self::SshTunnel],
+            _ => Self::all(),
+        }
     }
 }
 
@@ -217,6 +227,7 @@ pub struct ConnectionInfo {
     pub user: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// Oracle 连接时保存服务名。
     pub database: Option<String>,
     /// PostgreSQL / Kingbase `search_path` (JDBC `currentSchema`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -286,6 +297,7 @@ impl ConnectionInfo {
             EngineKind::Mysql | EngineKind::MariaDb => 3306,
             EngineKind::Postgres => 5432,
             EngineKind::Kingbase => 54321,
+            EngineKind::Oracle => 1521,
             EngineKind::Sqlite => 0,
         }
     }
@@ -436,6 +448,7 @@ pub fn parse_connection_string(s: &str) -> Result<ConnectionInfo, String> {
         "mariadb" => EngineKind::MariaDb,
         "postgres" | "postgresql" => EngineKind::Postgres,
         "kingbase" | "kingbase8" => EngineKind::Kingbase,
+        "oracle" => return parse_oracle_url(s),
         "sqlite" => EngineKind::Sqlite,
         other => return Err(format!("unknown scheme: {other}")),
     };
@@ -503,6 +516,36 @@ pub fn parse_connection_string(s: &str) -> Result<ConnectionInfo, String> {
     })
 }
 
+fn parse_oracle_url(input: &str) -> Result<ConnectionInfo, String> {
+    let url = url::Url::parse(input).map_err(|error| format!("Invalid Oracle URL: {error}"))?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("Oracle URL must use oracle://user:password@host:port/service_name.".into());
+    }
+    fn decode(value: &str) -> Result<String, String> {
+        percent_encoding::percent_decode_str(value)
+            .decode_utf8()
+            .map(|decoded| decoded.into_owned())
+            .map_err(|_| "Oracle URL contains an invalid UTF-8 value.".into())
+    }
+
+    let host = url.host_str().unwrap_or_default().to_owned();
+    let user = decode(url.username())?;
+    let info = ConnectionInfo {
+        name: format!("{user}@{host}"),
+        engine: EngineKind::Oracle,
+        host,
+        port: url
+            .port()
+            .unwrap_or_else(|| ConnectionInfo::default_port_for_engine(EngineKind::Oracle)),
+        user,
+        password: url.password().map(decode).transpose()?,
+        database: Some(decode(url.path().strip_prefix('/').unwrap_or_default())?),
+        ..Default::default()
+    };
+    validate_connection(&info)?;
+    Ok(info)
+}
+
 fn parse_search_path_query(query: &str) -> Option<String> {
     if query.is_empty() {
         return None;
@@ -538,6 +581,52 @@ pub fn validate_connection(info: &ConnectionInfo) -> Result<(), String> {
         match &info.database {
             Some(p) if !p.is_empty() => return Ok(()),
             _ => return Err("SQLite database file path is required.".into()),
+        }
+    }
+
+    if info.engine == EngineKind::Oracle {
+        if !ConnectionMethod::for_engine(info.engine).contains(&info.method)
+            || info.ssl.enabled
+            || info.aws.enabled
+            || info.vault.enabled
+        {
+            return Err("Oracle supports TCP/IP and SSH connections.".into());
+        }
+        if info.user.is_empty() {
+            return Err("Please enter an Oracle user name.".into());
+        }
+        let service = info.database.as_deref().unwrap_or_default();
+        if service.is_empty() {
+            return Err("Please enter an Oracle service name.".into());
+        }
+        if !service
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-$".contains(&byte))
+        {
+            return Err("Invalid Oracle service name.".into());
+        }
+        let host = info.host.as_str();
+        let ip = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
+        if (host.is_empty()
+            || !host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte)))
+            && ip.parse::<std::net::IpAddr>().is_err()
+        {
+            return Err("Please enter a valid Oracle host name.".into());
+        }
+        if info.port == 0 {
+            return Err("Please enter a valid Oracle port.".into());
+        }
+        if info.ssh.as_ref().is_some_and(|ssh| {
+            ssh.remote_socket_path
+                .as_deref()
+                .is_some_and(|path| !path.trim().is_empty())
+        }) {
+            return Err("Oracle SSH connections require a database host and port.".into());
         }
     }
 
@@ -687,7 +776,27 @@ mod tests {
     fn parse_rejects_empty_and_unknown_scheme() {
         assert!(parse_connection_string("").is_err());
         assert!(parse_connection_string("   ").is_err());
-        assert!(parse_connection_string("oracle://user@host/db").is_err());
+        assert!(parse_connection_string("unknown://user@host/db").is_err());
+    }
+
+    #[test]
+    fn parses_oracle_service_url() {
+        let info = parse_connection_string("oracle://scott:p%40ss%2Fword@[::1]/XEPDB1").unwrap();
+        assert_eq!(info.engine, EngineKind::Oracle);
+        assert_eq!(info.user, "scott");
+        assert_eq!(info.password.as_deref(), Some("p@ss/word"));
+        assert_eq!(info.host, "[::1]");
+        assert_eq!(info.port, 1521);
+        assert_eq!(info.database.as_deref(), Some("XEPDB1"));
+
+        for url in [
+            "oracle://scott@localhost",
+            "oracle://scott@localhost:Array/XEPDB1",
+            "oracle://scott@localhost/XEPDB1/other",
+            "oracle://localhost/XEPDB1",
+        ] {
+            assert!(parse_connection_string(url).is_err(), "{url}");
+        }
     }
 
     #[test]

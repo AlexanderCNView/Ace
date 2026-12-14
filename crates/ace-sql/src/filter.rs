@@ -1,3 +1,5 @@
+use ace_core::EngineKind;
+use ace_driver::Dialect;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,11 +82,20 @@ impl FilterNode {
     }
 
     pub fn to_where_clause(&self, quote_ident: &dyn Fn(&str) -> String) -> String {
+        self.render(quote_ident, None)
+    }
+
+    pub fn to_where_clause_for_dialect(&self, dialect: &dyn Dialect) -> String {
+        let oracle = (dialect.engine() == EngineKind::Oracle).then_some(dialect);
+        self.render(&|column| dialect.quote_ident(column), oracle)
+    }
+
+    fn render(&self, quote_ident: &dyn Fn(&str) -> String, oracle: Option<&dyn Dialect>) -> String {
         match self {
             Self::Group { conj, children } => {
                 let parts: Vec<String> = children
                     .iter()
-                    .map(|c| c.to_where_clause(quote_ident))
+                    .map(|child| child.render(quote_ident, oracle))
                     .filter(|s| !s.is_empty())
                     .collect();
                 if parts.is_empty() {
@@ -107,6 +118,11 @@ impl FilterNode {
                 value2,
             } => {
                 let col = quote_ident(column);
+                let literal = |value: &str| literal(value, oracle);
+                if let (FilterOp::Regexp, Some(dialect)) = (op, oracle) {
+                    let pattern = dialect.quote_string(value.as_deref().unwrap_or(""));
+                    return format!("REGEXP_LIKE({col}, {pattern})");
+                }
                 match op {
                     FilterOp::IsNull | FilterOp::IsNotNull => {
                         format!("{col} {}", op.sql_op())
@@ -152,12 +168,18 @@ impl FilterNode {
     }
 }
 
-fn literal(s: &str) -> String {
+fn literal(s: &str, oracle: Option<&dyn Dialect>) -> String {
     if s.eq_ignore_ascii_case("null") {
         return "NULL".into();
     }
-    if s.parse::<i64>().is_ok() || s.parse::<f64>().is_ok() {
+    if s.parse::<i64>().is_ok()
+        || s.parse::<f64>()
+            .is_ok_and(|number| oracle.is_none() || number.is_finite())
+    {
         return s.to_string();
+    }
+    if let Some(dialect) = oracle {
+        return dialect.quote_string(s);
     }
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
 }
@@ -178,5 +200,20 @@ mod tests {
         let sql = node.to_where_clause(&|c| format!("`{c}`"));
         assert!(sql.contains("`id` > 10"));
         assert!(sql.contains("LIKE '%ace%'"));
+    }
+
+    #[test]
+    fn oracle_filter_preserves_backslashes_and_quotes_patterns() {
+        let dialect = ace_driver::OracleDialect;
+        let pattern = FilterNode::rule("NAME", FilterOp::Regexp, Some(r"^O'Neil\d".into()));
+        assert_eq!(
+            pattern.to_where_clause_for_dialect(&dialect),
+            r#"REGEXP_LIKE("NAME", '^O''Neil\d')"#
+        );
+        let path = FilterNode::rule("PATH", FilterOp::Eq, Some(r"a\b".into()));
+        assert_eq!(
+            path.to_where_clause_for_dialect(&dialect),
+            r#""PATH" = 'a\b'"#
+        );
     }
 }

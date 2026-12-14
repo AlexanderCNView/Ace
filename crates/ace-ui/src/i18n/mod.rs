@@ -88,12 +88,31 @@ pub fn t_fmt(msg: Msg, args: &[(&str, &str)]) -> SharedString {
     SharedString::from(tf(msg, args))
 }
 
+/// 单遍替换：已代入的值不会再被当作占位符，参数顺序无关。
 fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
-    let mut out = template.to_string();
-    for (key, value) in args {
-        let needle = format!("{{{key}}}");
-        out = out.replace(&needle, value);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let value = rest.find('}').and_then(|end| {
+            let key = &rest[1..end];
+            args.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (end, *value))
+        });
+        match value {
+            Some((end, value)) => {
+                out.push_str(value);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
     }
+    out.push_str(rest);
     out
 }
 
@@ -133,6 +152,28 @@ fn localize_form_error_in(locale: Locale, message: &str) -> String {
             Msg::SqlitePathRequired,
         ),
         ("Please enter a host name.", Msg::PleaseEnterHostName),
+        (
+            "Oracle supports TCP/IP and SSH connections.",
+            Msg::OracleConnectionMethodError,
+        ),
+        (
+            "Please enter an Oracle user name.",
+            Msg::OracleUsernameRequired,
+        ),
+        (
+            "Please enter an Oracle service name.",
+            Msg::OracleServiceRequired,
+        ),
+        ("Invalid Oracle service name.", Msg::OracleServiceInvalid),
+        (
+            "Please enter a valid Oracle host name.",
+            Msg::OracleHostInvalid,
+        ),
+        ("Please enter a valid Oracle port.", Msg::OraclePortInvalid),
+        (
+            "Oracle SSH connections require a database host and port.",
+            Msg::OracleSshDestinationRequired,
+        ),
         ("SSH details are required.", Msg::SshDetailsRequired),
         (
             "Please enter an SSH host name.",
@@ -324,6 +365,14 @@ mod tests {
                 msg.key()
             );
         }
+    }
+
+    #[test]
+    fn interpolate_does_not_expand_substituted_values() {
+        assert_eq!(
+            interpolate("{a} {b} {c", &[("a", "{b}"), ("b", "x")]),
+            "{b} x {c"
+        );
     }
 
     #[test]

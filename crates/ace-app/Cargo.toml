@@ -20,6 +20,7 @@ ace-io = { workspace = true }
 ace-mcp = { workspace = true }
 ace-mysql = { workspace = true }
 ace-net = { workspace = true }
+ace-oracle = { workspace = true }
 ace-postgres = { workspace = true }
 ace-sql = { workspace = true }
 ace-sqlite = { workspace = true }

@@ -1,16 +1,21 @@
+# Created by Codex on 2026-12-05
 [package]
 name = "ace-sync"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
-version.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-ace-core.workspace = true
-ace-driver.workspace = true
-sha2.workspace = true
-hex.workspace = true
+ace-core = { workspace = true }
+ace-driver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+tempfile = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
-ace-sqlite.workspace = true
-tokio.workspace = true
+ace-mysql = { workspace = true }
+ace-oracle = { workspace = true }
+ace-postgres = { workspace = true }
+ace-sqlite = { workspace = true }

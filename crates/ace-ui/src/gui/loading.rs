@@ -77,7 +77,7 @@ pub fn loading_inline_with_action(
         .into_any_element()
 }
 
-/// Non-blocking floating pill anchored at the top-right corner of a loading panel.
+/// Non-blocking floating pill inside a loading panel.
 /// Keeps existing rows/content readable and never blocks the rest of the window.
 pub fn loading_floating_badge(label: impl Into<SharedString>, p: Palette) -> AnyElement {
     loading_floating_badge_with_action(label, p, None)

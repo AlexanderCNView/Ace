@@ -1,3 +1,8 @@
+use futures::channel::oneshot;
+use futures::future::{FutureExt, Shared};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,9 +67,29 @@ pub struct QueryOptions {
 }
 
 /// Cancellation token for in-flight queries.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CancelToken {
-    inner: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    inner: Arc<CancelState>,
+}
+
+#[derive(Debug)]
+struct CancelState {
+    cancelled: AtomicBool,
+    signal: Mutex<Option<oneshot::Sender<()>>>,
+    notified: Shared<oneshot::Receiver<()>>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        let (signal, notified) = oneshot::channel();
+        Self {
+            inner: Arc::new(CancelState {
+                cancelled: AtomicBool::new(false),
+                signal: Mutex::new(Some(signal)),
+                notified: notified.shared(),
+            }),
+        }
+    }
 }
 
 impl CancelToken {
@@ -73,12 +98,19 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
-        self.inner
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if !self.inner.cancelled.swap(true, Ordering::AcqRel) {
+            if let Some(signal) = self.inner.signal.lock().unwrap().take() {
+                let _ = signal.send(());
+            }
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.inner.load(std::sync::atomic::Ordering::SeqCst)
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        let _ = self.inner.notified.clone().await;
     }
 
     pub fn child(&self) -> Self {

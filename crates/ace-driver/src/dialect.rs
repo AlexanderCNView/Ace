@@ -61,6 +61,11 @@ pub trait Dialect: Send + Sync {
         format!("EXPLAIN {query}")
     }
 
+    /// 切换当前库（Oracle 为当前 schema）的语句。
+    fn use_database_sql(&self, name: &str) -> String {
+        format!("USE {}", self.quote_ident(name))
+    }
+
     fn kill_query_sql(&self, process_id: u64) -> String {
         format!("KILL QUERY {process_id}")
     }
@@ -219,6 +224,93 @@ impl Dialect for PostgresDialect {
 
     fn kill_query_sql(&self, process_id: u64) -> String {
         format!("SELECT pg_cancel_backend({process_id})")
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OracleDialect;
+
+impl Dialect for OracleDialect {
+    fn engine(&self) -> EngineKind {
+        EngineKind::Oracle
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            schemas: true,
+            triggers: true,
+            views: true,
+            routines: true,
+            foreign_keys: true,
+            indexes: true,
+            transactions: true,
+            ..Capabilities::default()
+        }
+    }
+
+    fn quote_ident(&self, name: &str) -> String {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+
+    fn quote_string(&self, value: &str) -> String {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+
+    fn use_database_sql(&self, name: &str) -> String {
+        format!(
+            "ALTER SESSION SET CURRENT_SCHEMA = {}",
+            self.quote_ident(name)
+        )
+    }
+
+    fn format_value(&self, value: &Value) -> String {
+        match value {
+            Value::String(s) => self.quote_string(s),
+            Value::Json(j) => self.quote_string(&j.to_string()),
+            Value::Time(t) => self.quote_string(&t.to_string()),
+            Value::Bytes(b) => {
+                let hex: String = b.iter().map(|byte| format!("{byte:02X}")).collect();
+                format!("HEXTORAW('{hex}')")
+            }
+            Value::Date(d) => format!("DATE '{d}'"),
+            Value::DateTime(dt) => format!("TIMESTAMP '{}'", dt.format("%Y-%m-%d %H:%M:%S%.f")),
+            other => other.to_sql_literal(),
+        }
+    }
+
+    fn limit_offset(&self, limit: usize, offset: usize) -> String {
+        format!("OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY")
+    }
+
+    fn show_databases_sql(&self) -> String {
+        "SELECT DISTINCT owner FROM all_objects ORDER BY owner".into()
+    }
+
+    fn show_tables_sql(&self, schema: &str) -> String {
+        format!(
+            "SELECT object_name, object_type FROM all_objects WHERE owner = {} ORDER BY object_name",
+            self.quote_string(schema)
+        )
+    }
+
+    fn describe_table_sql(&self, schema: &str, table: &str) -> String {
+        format!(
+            "SELECT column_name, data_type, nullable FROM all_tab_columns WHERE owner = {} AND table_name = {} ORDER BY column_id",
+            self.quote_string(schema),
+            self.quote_string(table)
+        )
+    }
+
+    fn show_create_table_sql(&self, schema: &str, table: &str) -> String {
+        format!(
+            "SELECT DBMS_METADATA.GET_DDL('TABLE', {}, {}) FROM DUAL",
+            self.quote_string(table),
+            self.quote_string(schema)
+        )
+    }
+
+    fn explain_sql(&self, query: &str) -> String {
+        format!("EXPLAIN PLAN FOR {query}")
     }
 }
 

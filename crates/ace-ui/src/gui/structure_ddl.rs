@@ -9,15 +9,20 @@ use crate::gui::root::{
     new_input, new_select, new_textarea, read_input_val, read_select, replace_select_items,
     set_input_placeholder, set_input_val, AceApp,
 };
-use crate::gui::runtime::{exec_single_sql, fetch_structure, load_ddl_catalog, tokio_rt};
+use crate::gui::runtime::{
+    exec_single_sql, fetch_structure, load_ddl_catalog, open_raw_connection, tokio_rt,
+    LoggedConnection,
+};
 use crate::gui::state::{ConfirmAction, LoadingScope, ModalState, NoticeTone};
 use crate::i18n::{t, t_str, tf, Msg};
 use ace_core::{AceResult, EngineKind};
+use ace_driver::Connection;
 use ace_sql::schema::{default_length_for, length_placeholder_for, type_length_spec};
 use ace_sql::{ColumnSpec, DdlError};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::*;
+use std::sync::Arc;
 
 impl AceApp {
     pub(crate) fn open_add_database_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -555,35 +560,56 @@ impl AceApp {
         let Some(s) = self.active_tab_mut().session.as_mut() else {
             return;
         };
+        let engine = s.info.engine;
+        let schema = s.object_schema().to_owned();
+        let conn = s.conn.clone();
+        let session_id = conn.id();
+        let oracle_connection = (engine == EngineKind::Oracle)
+            .then(|| (s.info.clone(), s.console.clone(), s.current_db.clone()));
         let create_sql = s
             .table_meta
             .as_ref()
             .filter(|m| m.name == old_name)
             .and_then(|m| m.create_sql.clone());
-        let sqls = match ace_sql::duplicate_table_sqls(
-            s.info.engine,
-            s.object_schema(),
-            &old_name,
-            &new_tbl,
-            copy_content,
-            create_sql.as_deref(),
-        ) {
-            Ok(sqls) => sqls,
-            Err(e) => {
-                self.show_error_notice(t_str(Msg::DuplicateTable), ddl_error_message(&e), cx);
-                return;
-            }
-        };
-        let conn = s.conn.clone();
         s.loading
             .begin(LoadingScope::Objects, t_str(Msg::DuplicatingTable));
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
+            let source = old_name.clone();
+            let destination = new_tbl.clone();
+            let namespace = schema.clone();
             let res = tokio_rt()
                 .spawn(async move {
-                    for sql in &sqls {
-                        exec_single_sql(&conn, sql).await?;
+                    if let Some((info, console, database)) = oracle_connection {
+                        let (connection, tunnel) = open_raw_connection(&info).await?;
+                        let connection: Arc<dyn Connection> =
+                            Arc::new(LoggedConnection::new(connection, console, database, tunnel));
+                        let endpoint = ace_sync::Endpoint {
+                            connection,
+                            namespace,
+                        };
+                        let result = ace_sync::duplicate_oracle_table(
+                            &endpoint,
+                            &source,
+                            &destination,
+                            copy_content,
+                        )
+                        .await;
+                        let _ = endpoint.connection.close().await;
+                        return result;
+                    }
+                    let sqls = ace_sql::duplicate_table_sqls(
+                        engine,
+                        &namespace,
+                        &source,
+                        &destination,
+                        copy_content,
+                        create_sql.as_deref(),
+                    )
+                    .map_err(|error| ace_core::AceError::msg(error.to_string()))?;
+                    for sql in sqls {
+                        exec_single_sql(&conn, &sql).await?;
                     }
                     AceResult::Ok(())
                 })
@@ -591,15 +617,22 @@ impl AceApp {
                 .unwrap_or_else(|e| Err(ace_core::AceError::Query(e.to_string())));
             this.update_in(cx, |this, window, cx| {
                 if let Some(s) = this.session_by_tab_mut(tab_id) {
+                    if s.conn.id() != session_id {
+                        return;
+                    }
                     s.loading.end(LoadingScope::Objects);
+                    if s.object_schema() != schema {
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok(_) => {
                             s.status = tf(
                                 Msg::TableDuplicated,
                                 &[("from", &old_name), ("to", &new_tbl)],
                             );
-                            this.refresh_current_database_objects(window, cx);
-                            this.select_table(new_tbl, window, cx);
+                            this.refresh_database_objects_in(tab_id, window, cx);
+                            this.select_table_in(tab_id, new_tbl, window, cx);
                         }
                         Err(e) => {
                             this.show_error_notice_for_tab(
@@ -866,14 +899,7 @@ impl AceApp {
             length_placeholder_for(engine_kind, &current_type),
             false,
         );
-        self.bind_column_form_selects(
-            window,
-            cx,
-            engine_kind,
-            &data_type,
-            &charset,
-            &length,
-        );
+        self.bind_column_form_selects(window, cx, engine_kind, &data_type, &charset, &length);
 
         let spec = existing.clone();
         self.modal = Some(ModalState::EditColumn {
@@ -992,6 +1018,7 @@ impl AceApp {
         self._modal_subscriptions.clear();
         let spec = column_from_form(
             engine_kind,
+            original.as_ref(),
             read_input_val(&name, cx),
             read_select(&data_type, cx),
             read_input_val(&custom_type, cx),
@@ -1010,6 +1037,7 @@ impl AceApp {
         let Some(s) = self.active_tab().session.as_ref() else {
             return;
         };
+        let editing_existing_column = editing_old_name.is_some();
         let sqls = if let Some(old) = editing_old_name {
             match ace_sql::change_column_sqls(
                 engine_kind,
@@ -1046,7 +1074,13 @@ impl AceApp {
         if sqls.is_empty() {
             return;
         }
-        self.exec_ddl_sqls(sqls, t_str(Msg::ColumnSaved), window, cx);
+        self.exec_ddl_sqls(
+            sqls,
+            editing_existing_column,
+            t_str(Msg::ColumnSaved),
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn request_drop_selected_column(&mut self, cx: &mut Context<Self>) {
@@ -1548,21 +1582,40 @@ impl AceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.exec_ddl_sqls(vec![sql], ok_msg, window, cx);
+        self.exec_ddl_sqls(vec![sql], false, ok_msg, window, cx);
     }
 
-    pub(crate) fn exec_ddl_sqls(
+    fn exec_ddl_sqls(
         &mut self,
         sqls: Vec<String>,
+        editing_existing_column: bool,
         ok_msg: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if sqls.is_empty() {
+            return;
+        }
         let tab_id = self.active_tab().id;
         let Some(s) = self.active_tab_mut().session.as_mut() else {
             return;
         };
+        let engine = s.info.engine;
+        if !s.supports_gui_mutations()
+            && !(engine == EngineKind::Oracle && editing_existing_column && sqls.len() == 1)
+        {
+            return;
+        }
         let conn = s.conn.clone();
+        let independent_connection = editing_existing_column
+            && (engine.is_postgres_family() || engine == EngineKind::Oracle);
+        let connection_settings = independent_connection.then(|| {
+            let mut info = s.info.clone();
+            if engine.is_postgres_family() && !s.current_db.is_empty() {
+                info.database = Some(s.current_db.clone());
+            }
+            (info, s.console.clone(), s.current_db.clone())
+        });
         s.loading
             .begin(LoadingScope::Structure, t_str(Msg::ApplyingSchemaChange));
         cx.notify();
@@ -1570,6 +1623,18 @@ impl AceApp {
         cx.spawn_in(window, async move |this, cx| {
             let res = tokio_rt()
                 .spawn(async move {
+                    if let Some((info, console, database)) = connection_settings {
+                        let (connection, tunnel) = open_raw_connection(&info).await?;
+                        let connection: Arc<dyn Connection> =
+                            Arc::new(LoggedConnection::new(connection, console, database, tunnel));
+                        let result = if engine.is_postgres_family() && sqls.len() > 1 {
+                            connection.execute_ddl_transaction(&sqls).await
+                        } else {
+                            exec_single_sql(&connection, &sqls[0]).await.map(|_| ())
+                        };
+                        let _ = connection.close().await;
+                        return result;
+                    }
                     for sql in &sqls {
                         exec_single_sql(&conn, sql).await?;
                     }
@@ -1583,7 +1648,9 @@ impl AceApp {
                     match res {
                         Ok(_) => {
                             s.status = ok_msg.into();
-                            this.reload_selected_table(window, cx);
+                            if let Some(table) = s.selected_table.clone() {
+                                this.select_table_in(tab_id, table, window, cx);
+                            }
                         }
                         Err(e) => {
                             this.show_error_notice_for_tab(

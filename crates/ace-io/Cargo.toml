@@ -19,4 +19,5 @@ flate2 = { workspace = true }
 plist = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 uuid = { workspace = true }

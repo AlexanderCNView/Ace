@@ -9,6 +9,7 @@ use std::sync::Arc;
 pub fn registry() -> DriverRegistry {
     let mut reg = DriverRegistry::new();
     reg.register(ace_mysql::driver());
+    reg.register(ace_oracle::driver());
     reg.register(ace_postgres::driver());
     reg.register(ace_sqlite::driver());
     reg
@@ -54,9 +55,6 @@ pub async fn run_query(url: &str, sql: &str) -> anyhow::Result<()> {
 
 pub async fn run_export(url: &str, sql: &str, output: &str, format: &str) -> anyhow::Result<()> {
     let conn = open_url(url).await?;
-    let result = conn
-        .execute(sql, QueryOptions::default(), CancelToken::new())
-        .await?;
     let format = match format.to_lowercase().as_str() {
         "sql" => ExportFormat::Sql,
         "json" => ExportFormat::Json,
@@ -65,10 +63,14 @@ pub async fn run_export(url: &str, sql: &str, output: &str, format: &str) -> any
         "dot" => ExportFormat::Dot,
         _ => ExportFormat::Csv,
     };
+    let result = conn
+        .execute(sql, QueryOptions::default(), CancelToken::new())
+        .await?;
     let n = export_query_result(
         Path::new(output),
         &result,
         None,
+        conn.dialect(),
         &ExportOptions {
             format,
             ..Default::default()

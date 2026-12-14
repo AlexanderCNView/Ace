@@ -1,7 +1,9 @@
-use ace_core::{AceError, AceResult};
+use ace_core::{AceError, AceResult, EngineKind, Value};
+use ace_driver::{CancelToken, Connection, ObjectKind, QueryOptions, TableMeta};
 use ace_sql::split::StatementLexer;
 use encoding_rs::Encoding;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -52,6 +54,248 @@ pub struct ImportProgress {
     pub statements_done: u64,
     pub rows_done: u64,
     pub errors: Vec<String>,
+}
+
+const MAX_CSV_ROW_ERRORS: usize = 100;
+
+#[derive(Debug, Default)]
+pub struct CsvImportReport {
+    pub inserted: u64,
+    pub failed: u64,
+    pub errors: Vec<CsvRowError>,
+    pub cancelled: bool,
+    pub interrupted_line: Option<u64>,
+    pub terminal_error: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct CsvRowError {
+    pub line: u64,
+    pub error: String,
+}
+
+impl CsvImportReport {
+    fn record_failure(&mut self, line: u64, error: impl ToString) {
+        self.failed += 1;
+        if self.errors.len() < MAX_CSV_ROW_ERRORS {
+            self.errors.push(CsvRowError {
+                line,
+                error: error.to_string(),
+            });
+        }
+    }
+}
+
+pub async fn import_csv_into(
+    conn: &dyn Connection,
+    namespace: &str,
+    path: &Path,
+    options: &CsvImportOptions,
+    cancel: CancelToken,
+) -> AceResult<CsvImportReport> {
+    let mut report = CsvImportReport::default();
+    if cancel.is_cancelled() {
+        report.cancelled = true;
+        return Ok(report);
+    }
+    if options.create_table || options.mode != CsvImportMode::Insert {
+        return Err(AceError::NotSupported(
+            "CSV import inserts into an existing table".into(),
+        ));
+    }
+    if !Encoding::for_label(options.encoding.as_bytes())
+        .is_some_and(|encoding| encoding == encoding_rs::UTF_8)
+    {
+        return Err(AceError::NotSupported("CSV import requires UTF-8".into()));
+    }
+    if matches!(options.delimiter, b'\0' | b'\r' | b'\n' | b'"') {
+        return Err(AceError::msg("Invalid CSV delimiter"));
+    }
+    if options.table_name.is_empty() {
+        return Err(AceError::msg("Select a target table"));
+    }
+
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(options.delimiter)
+        .has_headers(options.has_headers)
+        .from_reader(File::open(path)?);
+    let width = if options.has_headers {
+        reader
+            .headers()
+            .map_err(|error| AceError::Io(error.to_string()))?
+            .len()
+    } else {
+        reader
+            .byte_headers()
+            .map_err(|error| AceError::Io(error.to_string()))?
+            .len()
+    };
+    let exists = conn
+        .list_objects(namespace)
+        .await?
+        .into_iter()
+        .any(|object| object.kind == ObjectKind::Table && object.name == options.table_name);
+    if !exists {
+        return Err(AceError::msg("The CSV target table no longer exists"));
+    }
+    let table = conn.table_meta(namespace, &options.table_name).await?;
+    let mappings = validated_csv_mappings(&options.mappings, width, &table)?;
+    let dialect = conn.dialect();
+    let engine = conn.info().engine;
+    let target = dialect.qualified_name(Some(namespace), &table.name);
+    let columns = mappings
+        .iter()
+        .map(|(_, column)| dialect.quote_ident(column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let prefix = format!("INSERT INTO {target} ({columns}) VALUES (");
+    let bound = match engine {
+        EngineKind::Mysql | EngineKind::MariaDb => {
+            Some(format!("{prefix}{})", vec!["?"; mappings.len()].join(", ")))
+        }
+        EngineKind::Oracle => Some(format!(
+            "{prefix}{})",
+            (1..=mappings.len())
+                .map(|index| format!(":{index}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        _ => None,
+    };
+
+    let mut record = csv::StringRecord::new();
+    loop {
+        if cancel.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
+        let line = reader.position().line();
+        match reader.read_record(&mut record) {
+            Ok(false) => break,
+            Ok(true) => {}
+            Err(error) if error.is_io_error() => {
+                report.terminal_error = Some(error.to_string());
+                break;
+            }
+            Err(error) => {
+                report.record_failure(error.position().map_or(line, csv::Position::line), error);
+                continue;
+            }
+        }
+        let line = record.position().map_or(line, csv::Position::line);
+        let fields = mappings.iter().map(|(index, _)| &record[*index]);
+        let result = if let Some(statement) = &bound {
+            let values = fields
+                .map(|field| {
+                    if field.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::from(field)
+                    }
+                })
+                .collect::<Vec<_>>();
+            conn.execute_bound(statement, &values, QueryOptions::default(), cancel.child())
+                .await
+        } else {
+            let mut statement = prefix.clone();
+            for (index, field) in fields.enumerate() {
+                if index != 0 {
+                    statement.push_str(", ");
+                }
+                append_csv_literal(&mut statement, engine, field);
+            }
+            statement.push(')');
+            conn.execute_single(&statement, QueryOptions::default(), cancel.child())
+                .await
+        };
+        match result {
+            Ok(_) => report.inserted += 1,
+            Err(error @ AceError::Query(_)) => report.record_failure(line, error),
+            Err(AceError::Cancelled) => {
+                report.cancelled = true;
+                report.interrupted_line = Some(line);
+                break;
+            }
+            Err(error) => {
+                report.interrupted_line = Some(line);
+                report.terminal_error = Some(error.to_string());
+                break;
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn validated_csv_mappings<'a>(
+    fields: &'a [CsvFieldMapping],
+    width: usize,
+    table: &TableMeta,
+) -> AceResult<Vec<(usize, &'a str)>> {
+    let mut sources = BTreeSet::new();
+    let mut targets = BTreeSet::new();
+    let mut mappings = Vec::new();
+    for field in fields.iter().filter(|field| !field.skip) {
+        let target = field
+            .target_column
+            .as_deref()
+            .ok_or_else(|| AceError::msg("Select a target for each mapped column"))?;
+        if field.source_index >= width || !sources.insert(field.source_index) {
+            return Err(AceError::msg(
+                "CSV source columns must exist and be mapped once",
+            ));
+        }
+        if !targets.insert(target) {
+            return Err(AceError::msg(
+                "A CSV target column is mapped more than once",
+            ));
+        }
+        let writable = table
+            .columns
+            .iter()
+            .find(|column| column.name == target)
+            .is_some_and(|column| {
+                let extra = column
+                    .extra
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                !extra.contains("virtual generated")
+                    && !extra.contains("stored generated")
+                    && !extra.contains("identity always")
+                    && extra != "virtual"
+            });
+        if !writable {
+            return Err(AceError::msg(format!("Invalid CSV target column {target}")));
+        }
+        mappings.push((field.source_index, target));
+    }
+    if mappings.is_empty() {
+        return Err(AceError::msg("Map at least one CSV column"));
+    }
+    Ok(mappings)
+}
+
+fn append_csv_literal(sql: &mut String, engine: EngineKind, field: &str) {
+    if field.is_empty() {
+        sql.push_str("NULL");
+    } else if engine == EngineKind::Sqlite {
+        use std::fmt::Write as _;
+        sql.push_str("CAST(X'");
+        for byte in field.bytes() {
+            let _ = write!(sql, "{byte:02x}");
+        }
+        sql.push_str("' AS TEXT)");
+    } else {
+        // PostgreSQL 显式使用 E 字符串，避免 session 设置改变转义规则。
+        sql.push_str("E'");
+        for character in field.chars() {
+            if matches!(character, '\\' | '\'') {
+                sql.push(character);
+            }
+            sql.push(character);
+        }
+        sql.push('\'');
+    }
 }
 
 /// Stream a SQL file into individual statements.

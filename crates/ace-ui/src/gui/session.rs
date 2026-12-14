@@ -2,8 +2,10 @@
 
 use crate::gui::console::ConsoleLog;
 use crate::gui::data_grid::{AceGridDelegate, QueryGridAction};
+use crate::gui::favorites::save_favorite_passwords;
 use crate::gui::root::{
-    new_input, query_editor_placeholder, read_input_val, set_input_val, AceApp,
+    new_input, query_editor_placeholder, read_input_val, refresh_draft_placeholders, set_input_val,
+    AceApp,
 };
 use crate::gui::runtime::{
     connect_session, expand_home, fetch_database_columns, fetch_structure, fetch_table_page,
@@ -24,7 +26,7 @@ use ace_core::{
 use ace_driver::meta::{TableMeta, TriggerMeta};
 use ace_driver::query::CancelToken;
 use ace_sql::database_switch_reconnects;
-use ace_store::{save_password, HistoryStore};
+use ace_store::HistoryStore;
 use gpui_kit::component::input::{EditorState, InputEvent};
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::table::{TableEvent, TableState};
@@ -48,7 +50,9 @@ impl AceApp {
             d.engine = engine;
             d.form_error = None;
             d.test_status = None;
-            if engine == EngineKind::Sqlite {
+            if engine == EngineKind::Sqlite
+                || !ConnectionMethod::for_engine(engine).contains(&d.method)
+            {
                 d.method = ConnectionMethod::Tcp;
             }
         }
@@ -64,11 +68,12 @@ impl AceApp {
                 .any(|u| current_user == *u);
             if is_default_user {
                 let next_user = engine.default_user();
-                if !next_user.is_empty() && current_user != next_user {
+                if current_user != next_user {
                     set_input_val(&user_input, next_user.to_string(), window, cx);
                 }
             }
         }
+        refresh_draft_placeholders(&self.active_tab().draft, window, cx);
         cx.notify();
     }
 
@@ -82,9 +87,13 @@ impl AceApp {
         info.engine = d.engine;
         info.method = d.method;
         info.host = read_input_val(&d.inputs.host, cx);
-        info.port = read_input_val(&d.inputs.port, cx)
-            .parse()
-            .unwrap_or(ConnectionInfo::default_port_for_engine(d.engine));
+        let port = read_input_val(&d.inputs.port, cx);
+        let default_port = if d.engine == EngineKind::Oracle && !port.trim().is_empty() {
+            0
+        } else {
+            ConnectionInfo::default_port_for_engine(d.engine)
+        };
+        info.port = port.trim().parse().unwrap_or(default_port);
         info.user = read_input_val(&d.inputs.user, cx);
 
         let typed_pwd = read_input_val(&d.inputs.password, cx);
@@ -105,39 +114,45 @@ impl AceApp {
         };
 
         info.color_index = d.color_index;
-        info.timezone = match &d.timezone {
-            TimeZoneMode::Fixed(_) => {
-                TimeZoneMode::Fixed(read_input_val(&d.inputs.timezone_fixed, cx))
-            }
-            other => other.clone(),
-        };
-        info.use_compression = d.use_compression;
-        info.allow_data_local_infile = d.allow_data_local_infile;
-        info.enable_cleartext_plugin = d.enable_cleartext_plugin;
+        if d.engine != EngineKind::Oracle {
+            info.timezone = match &d.timezone {
+                TimeZoneMode::Fixed(_) => {
+                    TimeZoneMode::Fixed(read_input_val(&d.inputs.timezone_fixed, cx))
+                }
+                other => other.clone(),
+            };
+            info.use_compression = d.use_compression;
+            info.allow_data_local_infile = d.allow_data_local_infile;
+            info.enable_cleartext_plugin = d.enable_cleartext_plugin;
 
-        let mut ssl = SslOptions {
-            enabled: d.use_ssl || d.method == ConnectionMethod::AwsIam,
-            request_rsa_key: d.request_rsa_key,
-            verify_server_cert: d.verify_server_cert,
-            ..Default::default()
-        };
-        let ssl_key = read_input_val(&d.inputs.ssl_key, cx);
-        let ssl_cert = read_input_val(&d.inputs.ssl_cert, cx);
-        let ssl_ca = read_input_val(&d.inputs.ssl_ca, cx);
-        if !ssl_key.trim().is_empty() {
-            ssl.client_key_path = Some(ssl_key);
+            let mut ssl = SslOptions {
+                enabled: d.use_ssl || d.method == ConnectionMethod::AwsIam,
+                request_rsa_key: d.request_rsa_key,
+                verify_server_cert: d.verify_server_cert,
+                ..Default::default()
+            };
+            let ssl_key = read_input_val(&d.inputs.ssl_key, cx);
+            let ssl_cert = read_input_val(&d.inputs.ssl_cert, cx);
+            let ssl_ca = read_input_val(&d.inputs.ssl_ca, cx);
+            if !ssl_key.trim().is_empty() {
+                ssl.client_key_path = Some(ssl_key);
+            }
+            if !ssl_cert.trim().is_empty() {
+                ssl.client_cert_path = Some(ssl_cert);
+            }
+            if !ssl_ca.trim().is_empty() {
+                ssl.ca_cert_path = Some(ssl_ca);
+            }
+            info.ssl = ssl;
         }
-        if !ssl_cert.trim().is_empty() {
-            ssl.client_cert_path = Some(ssl_cert);
-        }
-        if !ssl_ca.trim().is_empty() {
-            ssl.ca_cert_path = Some(ssl_ca);
-        }
-        info.ssl = ssl;
 
         if d.method == ConnectionMethod::SshTunnel {
             let key = read_input_val(&d.inputs.ssh_key, cx);
-            let remote = read_input_val(&d.inputs.ssh_remote_socket, cx);
+            let remote = if d.engine == EngineKind::Oracle {
+                String::new()
+            } else {
+                read_input_val(&d.inputs.ssh_remote_socket, cx)
+            };
             let ssh_pwd = read_input_val(&d.inputs.ssh_password, cx);
             info.ssh = Some(SshOptions {
                 host: read_input_val(&d.inputs.ssh_host, cx),
@@ -306,10 +321,15 @@ impl AceApp {
         let console = ConsoleLog::new();
         let console_for_bg = console.clone();
         let info_for_bg = info.clone();
+        let oracle_schema = restore
+            .as_ref()
+            .and_then(|snapshot| snapshot.oracle_schema.clone());
 
         cx.spawn_in(window, async move |this, cx| {
             let res = tokio_rt()
-                .spawn(async move { connect_session(&info_for_bg, console_for_bg).await })
+                .spawn(async move {
+                    connect_session(&info_for_bg, console_for_bg, oracle_schema.as_deref()).await
+                })
                 .await
                 .unwrap_or_else(|e| Err(ace_core::AceError::Connection(e.to_string())));
 
@@ -317,24 +337,13 @@ impl AceApp {
                 match res {
                     Ok(bundle) => {
                         // Persist updated password if connecting via an existing saved favorite
-                        if let Some(tab) = this.tabs.iter().find(|t| t.id == tab_id) {
-                            if let Some(fav_id) = tab.draft.selected_favorite {
-                                if let Some(pwd) =
-                                    info.password.as_deref().filter(|s| !s.is_empty())
-                                {
-                                    let _ = save_password(&fav_id.to_string(), pwd);
-                                }
-                                if let Some(spwd) = info
-                                    .ssh
-                                    .as_ref()
-                                    .and_then(|s| s.password.as_deref())
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    let _ = save_password(&format!("{fav_id}:ssh"), spwd);
-                                }
-                            }
-                        }
-                        let session = this.build_workspace_session(
+                        let saved = this
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .and_then(|tab| tab.draft.selected_favorite)
+                            .is_none_or(|id| save_favorite_passwords(id, &info));
+                        let mut session = this.build_workspace_session(
                             tab_id,
                             info.clone(),
                             bundle,
@@ -342,6 +351,9 @@ impl AceApp {
                             window,
                             cx,
                         );
+                        if !saved {
+                            session.status = t_str(Msg::FavoritePasswordSaveFailed).to_owned();
+                        }
                         if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
                             tab.draft.connecting = false;
                             tab.session = Some(session);
@@ -549,6 +561,7 @@ impl AceApp {
             db_select,
             objects: bundle.objects,
             object_filter,
+            object_list_scroll: UniformListScrollHandle::new(),
             selected_table: None,
             main_tab: MainViewTab::Content,
             table_meta: None,
@@ -567,7 +580,10 @@ impl AceApp {
             row_count: None,
             row_count_is_estimate: false,
             page_offset: 0,
-            page_size: ace_store::load_settings().unwrap_or_default().table.page_size(),
+            page_size: ace_store::load_settings()
+                .unwrap_or_default()
+                .table
+                .page_size(),
             sort_column: None,
             sort_desc: false,
             where_clause: None,
@@ -585,6 +601,7 @@ impl AceApp {
             query_result_table,
             query_message: String::new(),
             query_error: None,
+            query_cancel: None,
             query_drawer: QueryDrawerTab::History,
             query_drawer_open: false,
             query_cell_edit_input,
@@ -615,6 +632,7 @@ impl AceApp {
             });
         });
 
+        let supports_mutations = session.supports_gui_mutations();
         let content_cell_click = {
             let weak_self = cx.entity().downgrade();
             Rc::new(move |row, col, window: &mut Window, cx: &mut App| {
@@ -648,7 +666,7 @@ impl AceApp {
             delegate.set_on_sort(on_sort);
             delegate.set_on_cell_click(content_cell_click);
             delegate.set_on_cell_double_click(content_cell_double);
-            delegate.set_on_grid_action(content_grid_action);
+            delegate.set_on_grid_action(content_grid_action, supports_mutations);
         });
 
         let query_edit_handler = {
@@ -674,7 +692,7 @@ impl AceApp {
         session.query_result_table.update(cx, |table, _| {
             let delegate = table.delegate_mut();
             delegate.set_on_cell_double_click(query_edit_handler);
-            delegate.set_on_grid_action(query_grid_action);
+            delegate.set_on_grid_action(query_grid_action, supports_mutations);
         });
 
         let db_sub = cx.subscribe_in(
@@ -855,10 +873,15 @@ impl AceApp {
     ) {
         // GPUI Kit's Select search input subscribes to the window that created it.
         // Recreate these controls with the same committed selections in the new window.
-        let databases: Vec<SharedString> = session.databases.iter().cloned().map(Into::into).collect();
+        let databases: Vec<SharedString> =
+            session.databases.iter().cloned().map(Into::into).collect();
         let mut filter_columns = vec![t(Msg::CustomWhere)];
         filter_columns.extend(
-            session.content_columns.iter().cloned().map(SharedString::from),
+            session
+                .content_columns
+                .iter()
+                .cloned()
+                .map(SharedString::from),
         );
         let filter_ops = filter_ops_localized()
             .into_iter()
@@ -874,7 +897,8 @@ impl AceApp {
                 .and_then(|value| items.iter().position(|item| *item == value))
                 .map(IndexPath::new);
             *select = cx.new(|cx| {
-                SelectState::new(SearchableVec::new(items), index, window, cx).searchable(searchable)
+                SelectState::new(SearchableVec::new(items), index, window, cx)
+                    .searchable(searchable)
             });
         }
         Self::bind_workspace_session(tab_id, session, window, cx);
@@ -889,6 +913,9 @@ impl AceApp {
 
     pub(crate) fn disconnect_active_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = self.active_tab_mut().session.take() {
+            if let Some(cancel) = &session.query_cancel {
+                cancel.cancel();
+            }
             self.save_session_query_draft(&session, cx);
             let conn = session.conn;
             tokio_rt().spawn(async move {
@@ -1023,7 +1050,7 @@ impl AceApp {
             let console_for_bg = console.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let res = tokio_rt()
-                    .spawn(async move { connect_session(&info_for_bg, console_for_bg).await })
+                    .spawn(async move { connect_session(&info_for_bg, console_for_bg, None).await })
                     .await
                     .unwrap_or_else(|e| Err(ace_core::AceError::Connection(e.to_string())));
 
@@ -1033,24 +1060,13 @@ impl AceApp {
                             tokio_rt().spawn(async move {
                                 let _ = old_conn.close().await;
                             });
-                            if let Some(tab) = this.tabs.iter().find(|t| t.id == tab_id) {
-                                if let Some(fav_id) = tab.draft.selected_favorite {
-                                    if let Some(pwd) =
-                                        info.password.as_deref().filter(|s| !s.is_empty())
-                                    {
-                                        let _ = save_password(&fav_id.to_string(), pwd);
-                                    }
-                                    if let Some(spwd) = info
-                                        .ssh
-                                        .as_ref()
-                                        .and_then(|s| s.password.as_deref())
-                                        .filter(|s| !s.is_empty())
-                                    {
-                                        let _ = save_password(&format!("{fav_id}:ssh"), spwd);
-                                    }
-                                }
-                            }
-                            let session = this.build_workspace_session(
+                            let saved = this
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tab_id)
+                                .and_then(|tab| tab.draft.selected_favorite)
+                                .is_none_or(|id| save_favorite_passwords(id, &info));
+                            let mut session = this.build_workspace_session(
                                 tab_id,
                                 info.clone(),
                                 bundle,
@@ -1058,6 +1074,9 @@ impl AceApp {
                                 window,
                                 cx,
                             );
+                            if !saved {
+                                session.status = t_str(Msg::FavoritePasswordSaveFailed).to_owned();
+                            }
                             if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
                                 tab.draft.connecting = false;
                                 tab.session = Some(session);
@@ -1093,6 +1112,7 @@ impl AceApp {
             return;
         }
         let conn = session.conn.clone();
+        let is_oracle = session.info.engine == EngineKind::Oracle;
         session.loading.begin(
             LoadingScope::Objects,
             tf(Msg::LoadingDatabase, &[("name", &database)]),
@@ -1102,14 +1122,20 @@ impl AceApp {
         cx.spawn_in(window, async move |this, cx| {
             let res = tokio_rt()
                 .spawn(async move {
-                    conn.use_database(&database).await?;
-                    let objects = conn.list_objects(&database).await?;
+                    let objects = if is_oracle {
+                        let objects = conn.list_objects(&database).await?;
+                        conn.use_database(&database).await?;
+                        objects
+                    } else {
+                        conn.use_database(&database).await?;
+                        conn.list_objects(&database).await?
+                    };
                     AceResult::Ok((database, objects))
                 })
                 .await
                 .unwrap_or_else(|e| Err(ace_core::AceError::Query(e.to_string())));
 
-            this.update_in(cx, |this, _window, cx| {
+            this.update_in(cx, |this, window, cx| {
                 if let Some(s) = this.session_by_tab_mut(tab_id) {
                     s.loading.end(LoadingScope::Objects);
                     match res {
@@ -1132,22 +1158,40 @@ impl AceApp {
                             s.current_schema = db.clone();
                             s.objects = objects;
                             s.selected_table = None;
+                            s.table_load_seq = s.table_load_seq.wrapping_add(1);
+                            s.invalidate_row_count();
                             s.table_meta = None;
                             s.triggers.clear();
                             s.selected_cell = None;
                             s.content_columns.clear();
-                            s.content_raw = None;
-                            s.content_table.update(cx, |t, cx| {
-                                t.delegate_mut().clear();
-                                t.refresh(cx);
-                            });
+                            s.clear_content_page(cx);
                             s.structure_table.update(cx, |t, cx| {
                                 t.delegate_mut().clear();
                                 t.refresh(cx);
                             });
-                            s.status = tf(Msg::DatabaseLabel, &[("db", &db)]);
+                            s.status = if engine == EngineKind::Oracle {
+                                tf(Msg::SchemaLabel, &[("schema", &db)])
+                            } else {
+                                tf(Msg::DatabaseLabel, &[("db", &db)])
+                            };
                         }
-                        Err(e) => s.status = tf(Msg::SwitchDbError, &[("error", &e.to_string())]),
+                        Err(e) => {
+                            let msg = if is_oracle {
+                                let previous =
+                                    s.databases.iter().position(|name| name == &s.current_db);
+                                s.db_select.update(cx, |state, cx| {
+                                    state.set_selected_index(
+                                        previous.map(IndexPath::new),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                Msg::SwitchSchemaError
+                            } else {
+                                Msg::SwitchDbError
+                            };
+                            s.status = tf(msg, &[("error", &e.to_string())]);
+                        }
                     }
                 }
                 cx.notify();
@@ -1246,13 +1290,23 @@ impl AceApp {
         cx: &mut Context<Self>,
     ) {
         let tab_id = self.active_tab().id;
-        let Some(session) = self.active_tab_mut().session.as_mut() else {
+        self.refresh_database_objects_in(tab_id, window, cx);
+    }
+
+    pub(super) fn refresh_database_objects_in(
+        &mut self,
+        tab_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session_by_tab_mut(tab_id) else {
             return;
         };
         if session.object_schema().is_empty() {
             return;
         }
         let conn = session.conn.clone();
+        let session_id = conn.id();
         let schema = session.object_schema().to_string();
         session
             .loading
@@ -1260,13 +1314,21 @@ impl AceApp {
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
+            let requested_schema = schema.clone();
             let res = tokio_rt()
-                .spawn(async move { conn.list_objects(&schema).await })
+                .spawn(async move { conn.list_objects(&requested_schema).await })
                 .await
                 .unwrap_or_else(|e| Err(ace_core::AceError::Query(e.to_string())));
             this.update_in(cx, |this, _window, cx| {
                 if let Some(s) = this.session_by_tab_mut(tab_id) {
+                    if s.conn.id() != session_id {
+                        return;
+                    }
                     s.loading.end(LoadingScope::Objects);
+                    if s.object_schema() != schema {
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok(objs) => {
                             let cur = s.current_db.clone();
@@ -1371,17 +1433,7 @@ impl AceApp {
         cx.spawn_in(window, async move |this, cx| {
             let content_res = tokio_rt()
                 .spawn(async move {
-                    fetch_table_page(
-                        &conn,
-                        &db,
-                        &tbl_b,
-                        page_size,
-                        0,
-                        None,
-                        None,
-                        cancel,
-                    )
-                    .await
+                    fetch_table_page(&conn, &db, &tbl_b, page_size, 0, None, None, cancel).await
                 })
                 .await
                 .unwrap_or_else(|e| Err(ace_core::AceError::Query(e.to_string())));
@@ -1541,7 +1593,7 @@ impl AceApp {
     /// Stop the in-flight content/query request: flip the cancel token, bump
     /// load seq so late results are ignored, clear loading UI, and ask the
     /// server to kill the backend query when supported.
-    pub(crate) fn cancel_active_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_active_work(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.active_tab_mut().session.as_mut() else {
             return;
         };
@@ -1561,16 +1613,7 @@ impl AceApp {
             session.query_error = None;
             session.query_message = t_str(Msg::QueryCancelled).to_string();
         }
-        let conn = session.conn.clone();
         cx.notify();
-
-        cx.spawn_in(window, async move |_this, _cx| {
-            let pid = conn.thread_id().await.ok().flatten();
-            if let Some(pid) = pid {
-                let _ = conn.kill_query(pid).await;
-            }
-        })
-        .detach();
     }
 }
 

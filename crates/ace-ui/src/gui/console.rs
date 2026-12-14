@@ -16,6 +16,22 @@ pub struct ConsoleEntry {
     pub error: Option<String>,
 }
 
+impl ConsoleEntry {
+    pub fn as_text(&self) -> String {
+        let ts = self.timestamp.format("%H:%M:%S");
+        match &self.error {
+            Some(err) => format!(
+                "[{ts}] /* {} — ERROR: {err} */\n{};",
+                self.database, self.sql
+            ),
+            None => format!(
+                "[{ts}] /* {} ({} ms) */\n{};",
+                self.database, self.duration_ms, self.sql
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ConsoleLog {
     inner: Arc<RwLock<ConsoleInner>>,
@@ -73,17 +89,34 @@ impl ConsoleLog {
             .read()
             .entries
             .iter()
-            .map(|e| {
-                let ts = e.timestamp.format("%H:%M:%S");
-                match &e.error {
-                    Some(err) => format!("[{ts}] /* {} — ERROR: {err} */\n{};", e.database, e.sql),
-                    None => format!(
-                        "[{ts}] /* {} ({} ms) */\n{};",
-                        e.database, e.duration_ms, e.sql
-                    ),
-                }
-            })
+            .map(ConsoleEntry::as_text)
             .collect::<Vec<_>>()
             .join("\n\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConsoleLog;
+
+    #[test]
+    fn formats_one_failed_record_with_its_sql_and_error() {
+        let log = ConsoleLog::new();
+        log.push("demo", "SELECT 1", 8, None);
+        let sql = "SELECT\n  missing_column";
+        let error = "Unknown column\nCheck the column name";
+        log.push("demo", sql, 10, Some(error.into()));
+
+        let entries = log.snapshot();
+        let failed = &entries[1];
+        let timestamp = failed.timestamp.format("%H:%M:%S");
+        assert_eq!(
+            failed.as_text(),
+            format!("[{timestamp}] /* demo — ERROR: {error} */\n{sql};"),
+        );
+        assert_eq!(
+            log.as_text(),
+            format!("{}\n\n{}", entries[0].as_text(), failed.as_text()),
+        );
     }
 }

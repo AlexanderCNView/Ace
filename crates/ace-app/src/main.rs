@@ -93,7 +93,7 @@ fn main() {
         Commands::Info => {
             println!("Ace {}", env!("CARGO_PKG_VERSION"));
             println!("UI: GPUI Kit 0.10.0 (latest)");
-            println!("Drivers: mysql, mariadb, postgres, kingbase, sqlite");
+            println!("Drivers: mysql, mariadb, postgres, kingbase, oracle, sqlite");
             println!("Default: `ace` or `ace gui` opens the desktop app.");
         }
         Commands::Connect { url } => {

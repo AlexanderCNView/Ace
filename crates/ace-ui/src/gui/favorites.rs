@@ -1,6 +1,8 @@
 //! Method group extracted from `root.rs` so `AceApp` stays the GPUI entity.
 
-use crate::gui::root::{new_input, read_input_val, set_input_val, AceApp};
+use crate::gui::root::{
+    new_input, read_input_val, refresh_draft_placeholders, set_input_val, AceApp,
+};
 use crate::gui::runtime::expand_home;
 use crate::gui::state::{ConfirmAction, ModalState};
 use crate::i18n::{t, t_str, tf, Msg};
@@ -212,6 +214,7 @@ impl AceApp {
             set_input_val(&tz_in, id.clone(), window, cx);
         }
 
+        refresh_draft_placeholders(&self.active_tab().draft, window, cx);
         cx.notify();
     }
 
@@ -248,7 +251,6 @@ impl AceApp {
             };
         }
         let secret_pwd = info.password.clone();
-        let secret_ssh_pwd = info.ssh.as_ref().and_then(|s| s.password.clone());
         let selected_fav = self.active_tab().draft.selected_favorite;
         let selected_group = self.active_tab().draft.selected_group;
 
@@ -274,21 +276,22 @@ impl AceApp {
             info.id
         };
 
-        if let Some(pwd) = &secret_pwd {
-            if !pwd.is_empty() {
-                let _ = save_password(&target_id.to_string(), pwd);
-            }
-        }
-        if let Some(spwd) = &secret_ssh_pwd {
-            if !spwd.is_empty() {
-                let _ = save_password(&format!("{target_id}:ssh"), spwd);
-            }
-        }
+        let passwords_saved = save_favorite_passwords(target_id, &info);
+        let favorite_saved = save_favorites(&self.favorites).is_ok();
         let d = &mut self.active_tab_mut().draft;
         d.selected_favorite = Some(target_id);
         d.retained_password = secret_pwd;
-        d.test_status = Some((true, t_str(Msg::FavoriteSaved).to_string()));
-        let _ = save_favorites(&self.favorites);
+        d.test_status = Some((
+            passwords_saved && favorite_saved,
+            t_str(if !favorite_saved {
+                Msg::FavoriteSaveFailed
+            } else if !passwords_saved {
+                Msg::FavoritePasswordSaveFailed
+            } else {
+                Msg::FavoriteSaved
+            })
+            .to_owned(),
+        ));
         cx.notify();
     }
 
@@ -427,4 +430,13 @@ impl AceApp {
     }
 
     // ─── Test Connection & Connect ──────────────────────────────────────────
+}
+
+
+pub(crate) fn save_favorite_passwords(id: Uuid, info: &ConnectionInfo) -> bool {
+    let database = info.password.as_deref().filter(|password| !password.is_empty());
+    let ssh = info.ssh.as_ref().and_then(|ssh| ssh.password.as_deref()).filter(|password| !password.is_empty());
+    let database_saved = database.is_none_or(|password| save_password(&id.to_string(), password).is_ok());
+    let ssh_saved = ssh.is_none_or(|password| save_password(&format!("{id}:ssh"), password).is_ok());
+    database_saved && ssh_saved
 }

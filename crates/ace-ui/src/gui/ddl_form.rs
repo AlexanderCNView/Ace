@@ -3,8 +3,9 @@
 use crate::i18n::{t, tf, Msg};
 use ace_core::EngineKind;
 use ace_sql::schema::{
-    data_types, default_collation_for, filter_collations, optional_value, ColumnSpec, DdlCatalog,
-    TableCreateSpec, CUSTOM_TYPE_OPTION, DEFAULT_OPTION,
+    column_option_visible, data_types, default_collation_for, filter_collations, is_mysql_family,
+    normalize_type_name, optional_value, ColumnOptionId, ColumnSpec, DdlCatalog, TableCreateSpec,
+    CUSTOM_TYPE_OPTION, DEFAULT_OPTION,
 };
 use gpui_kit::component::select::SelectItem;
 use gpui_kit::*;
@@ -182,7 +183,8 @@ pub fn selected_index(items: &[SelectOption], value: Option<&str>) -> Option<usi
 }
 
 pub fn column_from_form(
-    _engine: EngineKind,
+    engine: EngineKind,
+    original: Option<&ColumnSpec>,
     name: String,
     type_value: String,
     custom_type: String,
@@ -204,14 +206,58 @@ pub fn column_from_form(
     } else {
         type_value
     };
+    let is_builtin = !is_custom
+        && data_types(engine)
+            .iter()
+            .any(|typ| typ.eq_ignore_ascii_case(&data_type));
+    let visible = |option| {
+        let filter = is_mysql_family(engine)
+            || matches!(option, ColumnOptionId::Length | ColumnOptionId::Collation)
+                && (engine.is_postgres_family() || engine == EngineKind::Oracle);
+        !is_builtin || !filter || column_option_visible(engine, option, &data_type)
+    };
+    let original = original.filter(|column| {
+        normalize_type_name(&column.data_type)
+            .eq_ignore_ascii_case(&normalize_type_name(&data_type))
+    });
+    let length = if visible(ColumnOptionId::Length) {
+        optional_value(Some(&length))
+    } else {
+        original.and_then(|column| column.length.clone())
+    };
+    let charset = if visible(ColumnOptionId::Charset) {
+        optional_value(Some(&charset))
+    } else {
+        original.and_then(|column| column.charset.clone())
+    };
+    let collation = if visible(ColumnOptionId::Collation) {
+        optional_value(Some(&collation))
+    } else {
+        original.and_then(|column| column.collation.clone())
+    };
+    let flag = |option, value, original_value: fn(&ColumnSpec) -> bool| {
+        if visible(option) {
+            value
+        } else {
+            original.is_some_and(original_value)
+        }
+    };
+    let unsigned = flag(ColumnOptionId::Unsigned, unsigned, |col| col.unsigned);
+    let zerofill = flag(ColumnOptionId::Zerofill, zerofill, |col| col.zerofill);
+    let auto_increment = flag(ColumnOptionId::AutoIncrement, auto_increment, |col| {
+        col.auto_increment
+    });
+    let on_update = flag(ColumnOptionId::OnUpdateCurrentTimestamp, on_update, |col| {
+        col.on_update_current_timestamp
+    });
     ColumnSpec {
         name: name.trim().to_string(),
         data_type,
-        length: optional_value(Some(length.as_str())),
+        length,
         unsigned,
         zerofill,
-        charset: optional_value(Some(charset.as_str())),
-        collation: optional_value(Some(collation.as_str())),
+        charset,
+        collation,
         nullable,
         auto_increment,
         default: optional_value(Some(default_val.as_str())),
@@ -238,5 +284,73 @@ pub fn table_from_form(
         charset: optional_value(Some(charset.as_str())),
         collation: optional_value(Some(collation.as_str())),
         comment: optional_value(Some(comment.as_str())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::column_from_form;
+    use ace_core::EngineKind;
+    use ace_sql::{change_column_sqls, ColumnSpec, CUSTOM_TYPE_OPTION};
+
+    #[test]
+    fn column_type_change_excludes_hidden_attributes_from_mysql_ddl() {
+        let original = ColumnSpec {
+            name: "event_type".into(),
+            data_type: "VARCHAR".into(),
+            length: Some("255".into()),
+            charset: Some("utf8mb4".into()),
+            collation: Some("utf8mb4_unicode_ci".into()),
+            nullable: true,
+            ..ColumnSpec::default()
+        };
+        let submit = |original, target: &str, custom: &str| {
+            column_from_form(
+                EngineKind::Mysql,
+                original,
+                "event_type".into(),
+                target.into(),
+                custom.into(),
+                "255".into(),
+                "utf8mb4".into(),
+                "utf8mb4_unicode_ci".into(),
+                String::new(),
+                "事件类型".into(),
+                true,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+        };
+        let integer = submit(Some(&original), "INT", "");
+        let sql = change_column_sqls(
+            EngineKind::Mysql,
+            "gpts",
+            "alarm",
+            "event_type",
+            Some(&original),
+            &integer,
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            ["ALTER TABLE `gpts`.`alarm` MODIFY COLUMN `event_type` INT COMMENT '事件类型'"],
+        );
+
+        let legacy = ColumnSpec {
+            length: Some("11".into()),
+            ..integer
+        };
+        assert_eq!(
+            submit(Some(&legacy), "INT", "").length.as_deref(),
+            Some("11")
+        );
+
+        let custom = submit(Some(&original), CUSTOM_TYPE_OPTION, "VARCHAR");
+        assert_eq!(custom.length, original.length);
+        assert_eq!(custom.charset, original.charset);
+        assert_eq!(custom.collation, original.collation);
     }
 }

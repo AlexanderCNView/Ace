@@ -71,6 +71,7 @@ pub struct AceGridDelegate {
     on_cell_click: Option<CellDoubleClickHandler>,
     on_cell_double_click: Option<CellDoubleClickHandler>,
     on_grid_action: Option<QueryGridActionHandler>,
+    can_delete_rows: bool,
     loading: bool,
     editing_cell: Option<(usize, usize)>,
     edit_input: Option<Entity<InputState>>,
@@ -91,6 +92,7 @@ impl AceGridDelegate {
             on_cell_click: None,
             on_cell_double_click: None,
             on_grid_action: None,
+            can_delete_rows: false,
             loading: false,
             editing_cell: None,
             edit_input: None,
@@ -122,8 +124,9 @@ impl AceGridDelegate {
         self.on_cell_double_click = Some(handler);
     }
 
-    pub fn set_on_grid_action(&mut self, handler: QueryGridActionHandler) {
+    pub fn set_on_grid_action(&mut self, handler: QueryGridActionHandler, can_delete_rows: bool) {
         self.on_grid_action = Some(handler);
+        self.can_delete_rows = can_delete_rows;
     }
 
     pub fn set_empty_label(&mut self, empty_label: impl Into<SharedString>) {

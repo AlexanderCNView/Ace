@@ -6,10 +6,70 @@ use crate::meta::{
 };
 use crate::query::{CancelToken, QueryOptions};
 use crate::result::{QueryResult, StreamingQueryResult};
-use ace_core::{AceResult, ConnectionInfo, Value};
+use ace_core::{AceError, AceResult, ConnectionInfo, Value};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+#[derive(Debug, Clone)]
+pub struct BoundStatement {
+    pub namespace: String,
+    pub table: String,
+    pub sql: String,
+    pub params: Vec<Value>,
+}
+
+#[derive(Debug)]
+pub struct BatchError {
+    pub statement_index: Option<usize>,
+    pub error: AceError,
+    pub outcome_unknown: bool,
+}
+
+impl BatchError {
+    /// 不知道是哪条语句、也不确定事务是否已提交（提交失败、写入线程异常等）。
+    pub fn unknown(error: AceError) -> Self {
+        Self {
+            statement_index: None,
+            error,
+            outcome_unknown: true,
+        }
+    }
+
+    /// 事务结束后又被调用。
+    pub fn ended() -> Self {
+        Self::unknown(transaction_ended())
+    }
+}
+
+pub fn transaction_ended() -> AceError {
+    AceError::msg("The synchronization transaction has already ended")
+}
+
+pub fn require_one_affected_row(affected: u64) -> AceResult<()> {
+    if affected == 1 {
+        Ok(())
+    } else {
+        Err(AceError::Query(format!(
+            "Target row changed after comparison (expected one affected row, got {affected})"
+        )))
+    }
+}
+
+/// 一个写事务：可多次 `apply`，最后 `commit` 或 `rollback`；每条语句必须恰好影响一行。
+/// `apply` 或 `checkpoint` 出错时事务已回滚（或结果未知），之后不可再用；未结束即被丢弃时回滚。
+#[async_trait]
+pub trait BatchWriter: Send {
+    async fn apply(
+        &mut self,
+        statements: &[BoundStatement],
+        cancel: CancelToken,
+    ) -> Result<(), BatchError>;
+    /// 提交已写入的部分，并在同一会话上继续新事务，保留权限检查与预编译语句。
+    async fn checkpoint(&mut self) -> Result<(), BatchError>;
+    async fn commit(self: Box<Self>) -> Result<(), BatchError>;
+    async fn rollback(self: Box<Self>) -> AceResult<()>;
+}
 
 #[async_trait]
 pub trait Connection: Send + Sync {
@@ -45,9 +105,33 @@ pub trait Connection: Send + Sync {
         cancel: CancelToken,
     ) -> AceResult<QueryResult>;
 
-    /// Execute a parameterized write on the current session. No SQL interpolation.
-    async fn execute_bound(&self, _sql: &str, _values: &[Value]) -> AceResult<u64> {
-        Err(ace_core::AceError::NotSupported("bound writes".into()))
+    async fn execute_single(
+        &self,
+        sql: &str,
+        options: QueryOptions,
+        cancel: CancelToken,
+    ) -> AceResult<QueryResult> {
+        self.execute(sql, options, cancel).await
+    }
+
+    async fn execute_bound(
+        &self,
+        sql: &str,
+        params: &[Value],
+        options: QueryOptions,
+        cancel: CancelToken,
+    ) -> AceResult<QueryResult> {
+        if params.is_empty() {
+            self.execute(sql, options, cancel).await
+        } else {
+            Err(AceError::NotSupported("bound statements".into()))
+        }
+    }
+
+    async fn begin_batch_writer(&self) -> AceResult<Box<dyn BatchWriter + '_>> {
+        Err(AceError::NotSupported(
+            "transactional synchronization".into(),
+        ))
     }
 
     async fn execute_many(
@@ -64,6 +148,10 @@ pub trait Connection: Send + Sync {
             out.push(self.execute(sql, options.clone(), cancel.child()).await?);
         }
         Ok(out)
+    }
+
+    async fn execute_ddl_transaction(&self, _statements: &[String]) -> AceResult<()> {
+        Err(AceError::NotSupported("transactional DDL".into()))
     }
 
     async fn stream_query(

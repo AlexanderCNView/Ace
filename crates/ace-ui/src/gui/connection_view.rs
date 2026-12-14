@@ -345,6 +345,7 @@ impl AceApp {
             EngineKind::MariaDb => Some(t_str(Msg::EngineMariaDb)),
             EngineKind::Postgres => Some(t_str(Msg::EnginePostgres)),
             EngineKind::Kingbase => Some(t_str(Msg::EngineBadgeKingbase)),
+            EngineKind::Oracle => Some(t_str(Msg::EngineOracle)),
             EngineKind::Sqlite => Some(t_str(Msg::EngineSqlite)),
         };
 
@@ -422,7 +423,14 @@ impl AceApp {
         let tz = draft.timezone.clone();
         let is_selected_fav = draft.selected_favorite.is_some();
 
-        let shows_ssl = engine != EngineKind::Sqlite && method != ConnectionMethod::AwsIam;
+        let is_oracle = engine == EngineKind::Oracle;
+        let shows_options = !matches!(engine, EngineKind::Sqlite | EngineKind::Oracle);
+        let shows_ssl = shows_options && method != ConnectionMethod::AwsIam;
+        let database_label = if is_oracle {
+            Msg::OracleServiceName
+        } else {
+            Msg::Database
+        };
         let shows_ssl_files = shows_ssl && use_ssl;
 
         let tz_label = timezone_label(&tz);
@@ -457,7 +465,7 @@ impl AceApp {
                         p,
                     ));
                     method_fields.push(form_row(
-                        t_str(Msg::Database),
+                        t_str(database_label),
                         Input::new(&draft.inputs.database).with_size(CONTROL_SIZE),
                         p,
                     ));
@@ -493,7 +501,7 @@ impl AceApp {
                 }
                 ConnectionMethod::SshTunnel => {
                     method_fields.push(form_row(
-                        t_str(Msg::MysqlHost),
+                        t_str(if is_oracle { Msg::Host } else { Msg::MysqlHost }),
                         Input::new(&draft.inputs.host).with_size(CONTROL_SIZE),
                         p,
                     ));
@@ -510,7 +518,7 @@ impl AceApp {
                         p,
                     ));
                     method_fields.push(form_row(
-                        t_str(Msg::Database),
+                        t_str(database_label),
                         Input::new(&draft.inputs.database).with_size(CONTROL_SIZE),
                         p,
                     ));
@@ -554,11 +562,13 @@ impl AceApp {
                         Input::new(&draft.inputs.ssh_port).with_size(CONTROL_SIZE),
                         p,
                     ));
-                    method_fields.push(form_row(
-                        t_str(Msg::RemoteSocket),
-                        Input::new(&draft.inputs.ssh_remote_socket).with_size(CONTROL_SIZE),
-                        p,
-                    ));
+                    if !is_oracle {
+                        method_fields.push(form_row(
+                            t_str(Msg::RemoteSocket),
+                            Input::new(&draft.inputs.ssh_remote_socket).with_size(CONTROL_SIZE),
+                            p,
+                        ));
+                    }
                 }
                 ConnectionMethod::AwsIam => {
                     method_fields.push(form_row(
@@ -655,12 +665,11 @@ impl AceApp {
                             .w(px(480.))
                             .max_w_full()
                             .gap(px(12.))
-                            // Minimalist header hint + subtle engine selector
                             .child(
-                                h_flex()
+                                v_flex()
                                     .w_full()
-                                    .items_center()
-                                    .justify_between()
+                                    .items_start()
+                                    .gap(px(6.))
                                     .child(
                                         div()
                                             .text_xs()
@@ -669,6 +678,8 @@ impl AceApp {
                                     )
                                     .child(
                                         h_flex()
+                                            .max_w_full()
+                                            .flex_wrap()
                                             .gap(px(2.))
                                             .p(px(2.))
                                             .rounded(px(6.))
@@ -679,6 +690,7 @@ impl AceApp {
                                                     (EngineKind::MariaDb, Msg::EngineMariaDb),
                                                     (EngineKind::Postgres, Msg::EnginePostgres),
                                                     (EngineKind::Kingbase, Msg::EngineKingbase),
+                                                    (EngineKind::Oracle, Msg::EngineOracle),
                                                     (EngineKind::Sqlite, Msg::EngineSqlite),
                                                 ]
                                                 .into_iter()
@@ -745,7 +757,7 @@ impl AceApp {
                                                 .gap(px(2.))
                                                 .rounded(px(7.))
                                                 .bg(p.surface_subtle)
-                                                .children(ConnectionMethod::all().iter().map(|m| {
+                                                .children(ConnectionMethod::for_engine(engine).iter().map(|m| {
                                                     let m_val = *m;
                                                     let active = method == m_val;
                                                     div()
@@ -829,7 +841,7 @@ impl AceApp {
                                     // Dynamic method fields
                                     .children(method_fields)
                                     // Timezone selector (MySQL/MariaDB/PG)
-                                    .when(engine != EngineKind::Sqlite, |el| {
+                                    .when(shows_options, |el| {
                                         el.child(form_row(
                                             t_str(Msg::TimeZone),
                                             h_flex()
@@ -889,7 +901,7 @@ impl AceApp {
                                         ))
                                     })
                                     // Options checkboxes — aligned 2-column grid under inputs
-                                    .when(engine != EngineKind::Sqlite, |el| {
+                                    .when(shows_options, |el| {
                                         el.child(
                                             v_flex()
                                                 .w_full()

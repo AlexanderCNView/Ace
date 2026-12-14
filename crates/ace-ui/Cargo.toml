@@ -12,6 +12,7 @@ description = "GPUI desktop UI for Ace (latest gpui-kit)"
 ace-core = { workspace = true }
 ace-driver = { workspace = true }
 ace-mysql = { workspace = true }
+ace-oracle = { workspace = true }
 ace-postgres = { workspace = true }
 ace-sqlite = { workspace = true }
 ace-sql = { workspace = true }

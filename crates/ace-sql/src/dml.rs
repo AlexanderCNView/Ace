@@ -118,7 +118,7 @@ pub fn format_write_value(dialect: &dyn Dialect, value: &CellWriteValue) -> Stri
                         }
                     }
                 }
-                EngineKind::Sqlite => quoted,
+                EngineKind::Sqlite | EngineKind::Oracle => quoted,
             }
         }
     }

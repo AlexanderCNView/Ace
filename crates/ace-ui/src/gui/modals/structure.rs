@@ -539,11 +539,13 @@ impl AceApp {
                                         p,
                                     ))
                                 })
-                                .child(modal_row(
-                                    t(Msg::Default),
-                                    Input::new(default_val).with_size(CONTROL_SIZE),
-                                    p,
-                                ))
+                                .when(vis(ColumnOptionId::Default), |el| {
+                                    el.child(modal_row(
+                                        t(Msg::Default),
+                                        Input::new(default_val).with_size(CONTROL_SIZE),
+                                        p,
+                                    ))
+                                })
                                 .when(vis(ColumnOptionId::Comment), |el| {
                                     el.child(modal_row(
                                         t(Msg::Comment),

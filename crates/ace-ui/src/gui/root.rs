@@ -229,7 +229,12 @@ pub(crate) fn refresh_draft_placeholders(
     let i = &draft.inputs;
     set_input_placeholder(&i.name, t(Msg::OptionalName), window, cx);
     set_input_placeholder(&i.password, t(Msg::Password), window, cx);
-    set_input_placeholder(&i.database, t(Msg::Optional), window, cx);
+    let database_placeholder = if draft.engine == EngineKind::Oracle {
+        Msg::OracleServiceName
+    } else {
+        Msg::Optional
+    };
+    set_input_placeholder(&i.database, t(database_placeholder), window, cx);
     set_input_placeholder(&i.ssh_host, t(Msg::SshHost), window, cx);
     set_input_placeholder(&i.ssh_user, t(Msg::SshUser), window, cx);
     set_input_placeholder(&i.ssh_password, t(Msg::SshPassword), window, cx);
@@ -447,6 +452,12 @@ pub(crate) fn install_menus(cx: &mut App) {
             items: vec![
                 MenuItem::action(t_str(Msg::RunCurrentQuery), RunQueryCurrent),
                 MenuItem::action(t_str(Msg::RunAllQueries), RunQueryAll),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: t(Msg::MenuTools),
+            items: vec![
             ],
             disabled: false,
         },
@@ -715,6 +726,9 @@ impl AceApp {
         };
         let removed = self.tabs.remove(idx);
         if let Some(session) = removed.session {
+            if let Some(cancel) = &session.query_cancel {
+                cancel.cancel();
+            }
             self.save_session_query_draft(&session, cx);
             let conn = session.conn;
             tokio_rt().spawn(async move {
@@ -928,6 +942,7 @@ gpui_kit::assets::icon_assets!(
         Play,
         Plus,
         RefreshCw,
+        Repeat2,
         RotateCcw,
         Search,
         Settings,

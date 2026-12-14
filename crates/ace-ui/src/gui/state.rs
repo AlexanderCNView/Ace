@@ -97,6 +97,7 @@ pub struct WorkspaceSession {
 
     pub objects: Vec<DatabaseObject>,
     pub object_filter: Entity<InputState>,
+    pub object_list_scroll: UniformListScrollHandle,
     pub selected_table: Option<String>,
     pub main_tab: MainViewTab,
 
@@ -141,6 +142,7 @@ pub struct WorkspaceSession {
     pub query_result_table: Entity<TableState<AceGridDelegate>>,
     pub query_message: String,
     pub query_error: Option<String>,
+    pub query_cancel: Option<ace_driver::CancelToken>,
     pub query_drawer: QueryDrawerTab,
     pub query_drawer_open: bool,
     pub query_cell_edit_input: Entity<InputState>,
@@ -158,6 +160,31 @@ pub struct WorkspaceSession {
 }
 
 impl WorkspaceSession {
+    pub(super) fn clear_content_page(&mut self, cx: &mut App) {
+        self.content_raw = None;
+        self.page_offset = 0;
+        self.content_table.update(cx, |state, cx| {
+            state.clear_selection(cx);
+            state.delegate_mut().clear();
+            state.refresh(cx);
+        });
+    }
+
+    pub(super) fn invalidate_row_count(&mut self) {
+        self.row_count = None;
+        self.row_count_is_estimate = false;
+    }
+
+    pub(crate) fn supports_gui_mutations(&self) -> bool {
+        self.info.engine != ace_core::EngineKind::Oracle
+    }
+
+    pub(super) fn can_edit_content(&self) -> bool {
+        self.supports_gui_mutations()
+            && (self.table_meta.is_some() || !self.loading.structure())
+            && !self.loading.content()
+    }
+
     pub(crate) fn update_page_row_count(
         &mut self,
         exact: Option<u64>,
@@ -412,17 +439,21 @@ pub enum ConfirmAction {
     QuitApp,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExportPhase {
-    Fetching,
-    Writing,
+pub struct ExportJob {
+    pub id: Uuid,
+    pub cancel: ace_driver::CancelToken,
+}
+
+impl Drop for ExportJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExportProgress {
     pub done: u64,
     pub total: Option<u64>,
-    pub phase: ExportPhase,
 }
 
 /// How to fetch every row of a selected table for export.
@@ -624,9 +655,10 @@ pub enum ModalState {
         status: Option<String>,
         export_entire_table: bool,
         entire_table: Option<EntireTableExport>,
-        running: bool,
+        job: Option<ExportJob>,
         progress: Option<ExportProgress>,
     },
+    ImportCsv(Box<super::csv_import::CsvImportDialog>),
     ImportSql {
         path: Entity<InputState>,
         running: bool,

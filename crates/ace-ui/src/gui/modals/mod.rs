@@ -12,6 +12,7 @@ mod structure;
 use crate::gui::root::AceApp;
 use crate::gui::state::ModalState;
 use crate::gui::theme::Palette;
+use crate::i18n::{t, Msg};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{h_flex, v_flex, Icon, Sizable as _};
@@ -24,9 +25,10 @@ impl AceApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let p = Palette::for_app(cx);
+        let close = cx.listener(|this, _, _, cx| this.close_modal(cx));
         if matches!(self.modal, Some(ModalState::Settings { .. })) {
             let card = self.render_settings_modal(window, p, cx);
-            return Some(modal_backdrop(card, cx));
+            return Some(modal_backdrop(card, close).into_any_element());
         }
         let modal = self.modal.as_ref()?;
 
@@ -45,11 +47,14 @@ impl AceApp {
         // Occlude so wheel events cannot reach scrollers behind the overlay
         // (DataTable's ScrollableMask handles the wheel in the capture phase
         // and would otherwise scroll the main list instead of the dialog).
-        Some(modal_backdrop(card, cx))
+        Some(modal_backdrop(card, close).into_any_element())
     }
 }
 
-fn modal_backdrop(card: AnyElement, cx: &mut Context<AceApp>) -> AnyElement {
+pub(crate) fn modal_backdrop(
+    card: AnyElement,
+    close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     div()
         .id("modal-backdrop")
         .absolute()
@@ -60,11 +65,8 @@ fn modal_backdrop(card: AnyElement, cx: &mut Context<AceApp>) -> AnyElement {
         .items_center()
         .justify_center()
         .p(px(24.))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.close_modal(cx);
-        }))
+        .on_click(close)
         .child(card)
-        .into_any_element()
 }
 
 pub(crate) fn modal_shell(
@@ -74,6 +76,24 @@ pub(crate) fn modal_shell(
     cx: &mut Context<AceApp>,
     body: AnyElement,
     footer: AnyElement,
+) -> AnyElement {
+    modal_shell_with_close(
+        title,
+        width,
+        p,
+        body,
+        footer,
+        cx.listener(|this, _, _, cx| this.close_modal(cx)),
+    )
+}
+
+pub(crate) fn modal_shell_with_close(
+    title: impl Into<SharedString>,
+    width: Pixels,
+    p: Palette,
+    body: AnyElement,
+    footer: AnyElement,
+    close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let title: SharedString = title.into();
     v_flex()
@@ -110,8 +130,9 @@ pub(crate) fn modal_shell(
                     Button::new("mdl-x")
                         .ghost()
                         .xsmall()
+                        .accessibility_label(t(Msg::Close))
                         .icon(Icon::new(Lucide::X).size(px(13.)))
-                        .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))),
+                        .on_click(close),
                 ),
         )
         // Body

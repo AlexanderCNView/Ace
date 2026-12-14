@@ -6,13 +6,23 @@ use ace_sql::{DdlError, UnsupportedDdl};
 pub fn ddl_error_message(err: &DdlError) -> String {
     match err {
         DdlError::SqliteAlterUnsupported => t_str(Msg::SqliteCannotModifyColumn).to_string(),
-        DdlError::Unsupported { operation, .. } => unsupported_ddl_message(*operation),
+        DdlError::OracleColumnEditUnsupported => {
+            t_str(Msg::OracleColumnEditUnsupported).to_string()
+        }
+        DdlError::OracleColumnEditRequiresSeparateChanges => {
+            t_str(Msg::OracleColumnEditRequiresSeparateChanges).to_string()
+        }
+        DdlError::Unsupported {
+            engine: ace_core::EngineKind::Sqlite,
+            operation,
+        } => unsupported_ddl_message(*operation),
         other => other.to_string(),
     }
 }
 
 fn unsupported_ddl_message(operation: UnsupportedDdl) -> String {
     let msg = match operation {
+        UnsupportedDdl::EditStructure => Msg::SqliteCannotModifyColumn,
         UnsupportedDdl::CreateDatabase => Msg::SqliteCannotCreateDatabase,
         UnsupportedDdl::DropDatabase => Msg::SqliteCannotDropDatabase,
         UnsupportedDdl::AddForeignKey => Msg::SqliteCannotAddForeignKey,

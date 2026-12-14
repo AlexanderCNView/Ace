@@ -3,20 +3,24 @@ use ace_driver::dialect::{Dialect, SqliteDialect};
 use ace_driver::meta::*;
 use ace_driver::query::{CancelToken, QueryOptions};
 use ace_driver::result::{QueryResult, ResultColumn, StreamingQueryResult};
-use ace_driver::Connection;
+use ace_driver::{
+    require_one_affected_row, transaction_ended, BatchError, BatchWriter, BoundStatement,
+    Connection,
+};
 use async_trait::async_trait;
 use futures::stream;
-use rusqlite::types::ValueRef;
+use rusqlite::types::{Value as SqliteValue, ValueRef};
 use rusqlite::Connection as RuConnection;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 pub struct SqliteConnection {
     id: Uuid,
     info: ConnectionInfo,
-    conn: Mutex<RuConnection>,
+    conn: Arc<Mutex<RuConnection>>,
     dialect: Arc<dyn Dialect>,
 }
 
@@ -31,9 +35,247 @@ impl SqliteConnection {
         Ok(Self {
             id: Uuid::new_v4(),
             info: info.clone(),
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
             dialect: Arc::new(SqliteDialect),
         })
+    }
+}
+
+fn sqlite_params(values: &[Value]) -> AceResult<Vec<SqliteValue>> {
+    values
+        .iter()
+        .map(|value| match value {
+            Value::Null => Ok(SqliteValue::Null),
+            Value::String(text) => Ok(SqliteValue::Text(text.clone())),
+            Value::Bytes(bytes) => Ok(SqliteValue::Blob(bytes.clone())),
+            Value::I64(number) => Ok(SqliteValue::Integer(*number)),
+            Value::U64(number) => i64::try_from(*number)
+                .map(SqliteValue::Integer)
+                .map_err(|_| AceError::msg("Integer parameter is out of SQLite range")),
+            Value::F64(number) if number.is_finite() => Ok(SqliteValue::Real(*number)),
+            _ => Err(AceError::msg("Unsupported SQLite parameter")),
+        })
+        .collect()
+}
+
+enum WriterCommand {
+    Apply(
+        Vec<BoundStatement>,
+        CancelToken,
+        oneshot::Sender<Result<(), BatchError>>,
+    ),
+    Checkpoint(oneshot::Sender<AceResult<()>>),
+    Finish(bool, oneshot::Sender<AceResult<()>>),
+}
+
+/// 事务期间由阻塞线程持有连接锁；写入器被丢弃时通道关闭，线程回滚后才释放锁。
+struct SqliteBatchWriter {
+    commands: Option<mpsc::Sender<WriterCommand>>,
+}
+
+impl SqliteBatchWriter {
+    async fn finish(&mut self, commit: bool) -> AceResult<()> {
+        let Some(commands) = self.commands.take() else {
+            return Ok(());
+        };
+        let (reply, response) = oneshot::channel();
+        commands
+            .send(WriterCommand::Finish(commit, reply))
+            .map_err(|_| transaction_ended())?;
+        response.await.map_err(|_| transaction_ended())?
+    }
+}
+
+#[async_trait]
+impl BatchWriter for SqliteBatchWriter {
+    async fn apply(
+        &mut self,
+        statements: &[BoundStatement],
+        cancel: CancelToken,
+    ) -> Result<(), BatchError> {
+        let commands = self.commands.as_ref().ok_or_else(BatchError::ended)?;
+        let (reply, response) = oneshot::channel();
+        commands
+            .send(WriterCommand::Apply(statements.to_vec(), cancel, reply))
+            .map_err(|_| BatchError::ended())?;
+        let result = response.await.map_err(|_| BatchError::ended())?;
+        if result.is_err() {
+            self.commands = None;
+        }
+        result
+    }
+
+    async fn checkpoint(&mut self) -> Result<(), BatchError> {
+        let commands = self.commands.as_ref().ok_or_else(BatchError::ended)?;
+        let (reply, response) = oneshot::channel();
+        commands
+            .send(WriterCommand::Checkpoint(reply))
+            .map_err(|_| BatchError::ended())?;
+        let result = response.await.map_err(|_| BatchError::ended())?;
+        if result.is_err() {
+            self.commands = None;
+        }
+        result.map_err(BatchError::unknown)
+    }
+
+    async fn commit(mut self: Box<Self>) -> Result<(), BatchError> {
+        if self.commands.is_none() {
+            return Err(BatchError::ended());
+        }
+        self.finish(true).await.map_err(BatchError::unknown)
+    }
+
+    async fn rollback(mut self: Box<Self>) -> AceResult<()> {
+        self.finish(false).await
+    }
+}
+
+fn run_sqlite_writer(conn: &RuConnection, commands: mpsc::Receiver<WriterCommand>) {
+    for command in commands {
+        match command {
+            WriterCommand::Apply(statements, cancel, reply) => {
+                let result = apply_sqlite_statements(conn, &statements, &cancel);
+                let failed = result.is_err();
+                // 回滚失败时保留原始错误，并标记结果未知。
+                let _ = reply.send(result.map_err(|(statement_index, error)| BatchError {
+                    statement_index,
+                    error,
+                    outcome_unknown: conn.execute_batch("ROLLBACK").is_err(),
+                }));
+                if failed {
+                    return;
+                }
+            }
+            WriterCommand::Checkpoint(reply) => {
+                let result = conn
+                    .execute_batch("COMMIT; BEGIN IMMEDIATE")
+                    .map_err(|error| sqlite_query_error(error, &CancelToken::new()));
+                let failed = result.is_err();
+                if failed {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                let _ = reply.send(result);
+                if failed {
+                    return;
+                }
+            }
+            WriterCommand::Finish(commit, reply) => {
+                let result = conn
+                    .execute_batch(if commit { "COMMIT" } else { "ROLLBACK" })
+                    .map_err(|error| sqlite_query_error(error, &CancelToken::new()));
+                if result.is_err() {
+                    let _ = conn.execute_batch("ROLLBACK");
+                }
+                let _ = reply.send(result);
+                return;
+            }
+        }
+    }
+    let _ = conn.execute_batch("ROLLBACK");
+}
+
+fn apply_sqlite_statements(
+    conn: &RuConnection,
+    statements: &[BoundStatement],
+    cancel: &CancelToken,
+) -> Result<(), (Option<usize>, AceError)> {
+    for (index, statement) in statements.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err((None, AceError::Cancelled));
+        }
+        let affected = sqlite_params(&statement.params)
+            .and_then(|params| {
+                conn.prepare_cached(&statement.sql)
+                    .and_then(|mut prepared| prepared.execute(rusqlite::params_from_iter(params)))
+                    .map_err(|error| sqlite_query_error(error, cancel))
+            })
+            .map_err(|error| (Some(index), error))?;
+        require_one_affected_row(affected as u64).map_err(|error| (Some(index), error))?;
+    }
+    Ok(())
+}
+
+fn execute_sqlite(
+    conn: &RuConnection,
+    sql: &str,
+    params: &[SqliteValue],
+    options: QueryOptions,
+    cancel: &CancelToken,
+) -> AceResult<QueryResult> {
+    let started = Instant::now();
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|error| sqlite_query_error(error, cancel))?;
+    let column_count = stmt.column_count();
+    let columns: Vec<ResultColumn> = (0..column_count)
+        .map(|i| ResultColumn {
+            name: stmt.column_name(i).unwrap_or("?").to_string(),
+            table: None,
+            database: None,
+            data_type: String::new(),
+            nullable: true,
+            primary_key: false,
+            org_name: None,
+        })
+        .collect();
+
+    if columns.is_empty() {
+        let affected = stmt
+            .execute(rusqlite::params_from_iter(params))
+            .map_err(|error| sqlite_query_error(error, cancel))? as u64;
+        return Ok(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            affected_rows: affected,
+            last_insert_id: Some(conn.last_insert_rowid() as u64),
+            warnings: 0,
+            info: String::new(),
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    let max = options.max_rows.unwrap_or(usize::MAX);
+    let mut rows = Vec::new();
+    let mut rows_iter = stmt
+        .query(rusqlite::params_from_iter(params))
+        .map_err(|error| sqlite_query_error(error, cancel))?;
+    while rows.len() < max {
+        if cancel.is_cancelled() {
+            return Err(AceError::Cancelled);
+        }
+        let Some(row) = rows_iter
+            .next()
+            .map_err(|error| sqlite_query_error(error, cancel))?
+        else {
+            break;
+        };
+        let mut values = Vec::with_capacity(column_count);
+        for i in 0..column_count {
+            values.push(value_ref_to_ace(
+                row.get_ref(i)
+                    .map_err(|error| sqlite_query_error(error, cancel))?,
+            ));
+        }
+        rows.push(values);
+    }
+    Ok(QueryResult {
+        columns,
+        rows,
+        affected_rows: 0,
+        last_insert_id: None,
+        warnings: 0,
+        info: String::new(),
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+fn sqlite_query_error(error: rusqlite::Error, cancel: &CancelToken) -> AceError {
+    if cancel.is_cancelled()
+        && error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+    {
+        AceError::Cancelled
+    } else {
+        AceError::Query(error.to_string())
     }
 }
 
@@ -49,7 +291,10 @@ fn value_ref_to_ace(v: ValueRef<'_>) -> Value {
 
 fn query_sqlite_indexes(conn: &RuConnection, table: &str) -> AceResult<Vec<IndexMeta>> {
     let mut stmt = conn
-        .prepare(&format!("PRAGMA index_list(\"{}\")", table.replace('"', "\"\"")))
+        .prepare(&format!(
+            "PRAGMA index_list(\"{}\")",
+            table.replace('"', "\"\"")
+        ))
         .map_err(|e| AceError::Query(e.to_string()))?;
     let rows = stmt
         .query_map([], |r| {
@@ -67,7 +312,10 @@ fn query_sqlite_indexes(conn: &RuConnection, table: &str) -> AceResult<Vec<Index
     let mut out = Vec::new();
     for (name, unique, origin) in list {
         let mut cols = Vec::new();
-        if let Ok(mut cs) = conn.prepare(&format!("PRAGMA index_info(\"{}\")", name.replace('"', "\"\""))) {
+        if let Ok(mut cs) = conn.prepare(&format!(
+            "PRAGMA index_info(\"{}\")",
+            name.replace('"', "\"\"")
+        )) {
             if let Ok(crows) = cs.query_map([], |r| r.get::<_, String>(2)) {
                 for cr in crows.flatten() {
                     cols.push(IndexColumn {
@@ -92,7 +340,10 @@ fn query_sqlite_indexes(conn: &RuConnection, table: &str) -> AceResult<Vec<Index
 
 fn query_sqlite_foreign_keys(conn: &RuConnection, table: &str) -> AceResult<Vec<ForeignKeyMeta>> {
     let mut stmt = conn
-        .prepare(&format!("PRAGMA foreign_key_list(\"{}\")", table.replace('"', "\"\"")))
+        .prepare(&format!(
+            "PRAGMA foreign_key_list(\"{}\")",
+            table.replace('"', "\"\"")
+        ))
         .map_err(|e| AceError::Query(e.to_string()))?;
     let rows = stmt
         .query_map([], |r| {
@@ -142,7 +393,10 @@ impl Connection for SqliteConnection {
     }
 
     async fn ping(&self) -> AceResult<()> {
-        let conn = self.conn.lock().map_err(|e| AceError::Connection(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AceError::Connection(e.to_string()))?;
         conn.execute_batch("SELECT 1")
             .map_err(|e| AceError::Connection(e.to_string()))
     }
@@ -152,7 +406,10 @@ impl Connection for SqliteConnection {
     }
 
     async fn server_info(&self) -> AceResult<ServerInfo> {
-        let conn = self.conn.lock().map_err(|e| AceError::Connection(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AceError::Connection(e.to_string()))?;
         let version: String = conn
             .query_row("SELECT sqlite_version()", [], |r| r.get(0))
             .map_err(|e| AceError::Query(e.to_string()))?;
@@ -169,7 +426,10 @@ impl Connection for SqliteConnection {
     }
 
     async fn list_databases(&self) -> AceResult<Vec<String>> {
-        let conn = self.conn.lock().map_err(|e| AceError::Connection(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AceError::Connection(e.to_string()))?;
         let mut stmt = conn
             .prepare("PRAGMA database_list")
             .map_err(|e| AceError::Query(e.to_string()))?;
@@ -192,7 +452,10 @@ impl Connection for SqliteConnection {
     }
 
     async fn list_objects(&self, _database: &str) -> AceResult<Vec<DatabaseObject>> {
-        let conn = self.conn.lock().map_err(|e| AceError::Connection(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AceError::Connection(e.to_string()))?;
         let mut stmt = conn
             .prepare(
                 "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') \
@@ -223,9 +486,15 @@ impl Connection for SqliteConnection {
     }
 
     async fn table_meta(&self, database: &str, table: &str) -> AceResult<TableMeta> {
-        let conn = self.conn.lock().map_err(|e| AceError::Connection(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AceError::Connection(e.to_string()))?;
         let mut stmt = conn
-            .prepare(&format!("PRAGMA table_info(\"{}\")", table.replace('"', "\"\"")))
+            .prepare(&format!(
+                "PRAGMA table_info(\"{}\")",
+                table.replace('"', "\"\"")
+            ))
             .map_err(|e| AceError::Query(e.to_string()))?;
         let rows = stmt
             .query_map([], |r| {
@@ -288,7 +557,10 @@ impl Connection for SqliteConnection {
     }
 
     async fn list_indexes(&self, _database: &str, table: &str) -> AceResult<Vec<IndexMeta>> {
-        let conn = self.conn.lock().map_err(|e| AceError::Connection(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AceError::Connection(e.to_string()))?;
         query_sqlite_indexes(&conn, table)
     }
     async fn list_foreign_keys(
@@ -296,11 +568,17 @@ impl Connection for SqliteConnection {
         _database: &str,
         table: &str,
     ) -> AceResult<Vec<ForeignKeyMeta>> {
-        let conn = self.conn.lock().map_err(|e| AceError::Connection(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AceError::Connection(e.to_string()))?;
         query_sqlite_foreign_keys(&conn, table)
     }
     async fn list_triggers(&self, _database: &str, table: &str) -> AceResult<Vec<TriggerMeta>> {
-        let conn = self.conn.lock().map_err(|e| AceError::Connection(e.to_string()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AceError::Connection(e.to_string()))?;
         let mut stmt = conn
             .prepare("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name=?1 ORDER BY name")
             .map_err(|e| AceError::Query(e.to_string()))?;
@@ -347,84 +625,65 @@ impl Connection for SqliteConnection {
         options: QueryOptions,
         cancel: CancelToken,
     ) -> AceResult<QueryResult> {
+        self.execute_bound(sql, &[], options, cancel).await
+    }
+
+    async fn execute_bound(
+        &self,
+        sql: &str,
+        values: &[Value],
+        options: QueryOptions,
+        cancel: CancelToken,
+    ) -> AceResult<QueryResult> {
         if cancel.is_cancelled() {
             return Err(AceError::Cancelled);
         }
-        let started = Instant::now();
-        let conn = self.conn.lock().map_err(|e| AceError::Connection(e.to_string()))?;
-        let mut stmt = conn
-            .prepare(sql)
-            .map_err(|e| AceError::Query(e.to_string()))?;
-        let column_count = stmt.column_count();
-        let columns: Vec<ResultColumn> = (0..column_count)
-            .map(|i| ResultColumn {
-                name: stmt.column_name(i).unwrap_or("?").to_string(),
-                table: None,
-                database: None,
-                data_type: String::new(),
-                nullable: true,
-                primary_key: false,
-                org_name: None,
-            })
-            .collect();
-
-        if columns.is_empty() {
-            let affected = conn
-                .execute(sql, [])
-                .map_err(|e| AceError::Query(e.to_string()))? as u64;
-            return Ok(QueryResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                affected_rows: affected,
-                last_insert_id: Some(conn.last_insert_rowid() as u64),
-                warnings: 0,
-                info: String::new(),
-                duration_ms: started.elapsed().as_millis() as u64,
-            });
-        }
-
-        let max = options.max_rows.unwrap_or(usize::MAX);
-        let mut rows = Vec::new();
-        let mut rows_iter = stmt
-            .query([])
-            .map_err(|e| AceError::Query(e.to_string()))?;
-        while let Some(row) = rows_iter
-            .next()
-            .map_err(|e| AceError::Query(e.to_string()))?
-        {
-            if rows.len() >= max {
-                break;
+        let params = sqlite_params(values)?;
+        let conn = self.conn.clone();
+        let sql = sql.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn
+                .lock()
+                .map_err(|error| AceError::Connection(error.to_string()))?;
+            if cancel.is_cancelled() {
+                return Err(AceError::Cancelled);
             }
-            let mut values = Vec::with_capacity(column_count);
-            for i in 0..column_count {
-                values.push(value_ref_to_ace(row.get_ref(i).map_err(|e| AceError::Query(e.to_string()))?));
-            }
-            rows.push(values);
-        }
-        Ok(QueryResult {
-            columns,
-            rows,
-            affected_rows: 0,
-            last_insert_id: None,
-            warnings: 0,
-            info: String::new(),
-            duration_ms: started.elapsed().as_millis() as u64,
+            let progress = cancel.child();
+            conn.progress_handler(1000, Some(move || progress.is_cancelled()));
+            let result = execute_sqlite(&conn, &sql, &params, options, &cancel);
+            conn.progress_handler(0, None::<fn() -> bool>);
+            result
         })
+        .await
+        .map_err(|error| AceError::Query(error.to_string()))?
     }
 
-    async fn execute_bound(&self, sql: &str, values: &[Value]) -> AceResult<u64> {
-        use rusqlite::types::Value as Param;
-        let params = values.iter().map(|v| Ok(match v {
-            Value::Null => Param::Null,
-            Value::String(v) => Param::Text(v.clone()),
-            Value::Bytes(v) => Param::Blob(v.clone()),
-            Value::I64(v) => Param::Integer(*v),
-            Value::F64(v) if v.is_finite() => Param::Real(*v),
-            _ => return Err(AceError::msg("Unsupported SQLite parameter")),
-        })).collect::<AceResult<Vec<_>>>()?;
-        self.conn.lock().map_err(|e| AceError::Connection(e.to_string()))?
-            .execute(sql, rusqlite::params_from_iter(params))
-            .map(|n| n as u64).map_err(|e| AceError::Query(e.to_string()))
+    async fn begin_batch_writer(&self) -> AceResult<Box<dyn BatchWriter + '_>> {
+        let (commands, receiver) = mpsc::channel();
+        let (ready, started) = oneshot::channel();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = match conn.lock() {
+                Ok(conn) => conn,
+                Err(error) => {
+                    let _ = ready.send(Err(AceError::Connection(error.to_string())));
+                    return;
+                }
+            };
+            let begun = conn
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(|error| sqlite_query_error(error, &CancelToken::new()));
+            let begun_ok = begun.is_ok();
+            let _ = ready.send(begun);
+            // 调用方已放弃时发送端随之丢弃，worker 收不到命令会立即回滚。
+            if begun_ok {
+                run_sqlite_writer(&conn, receiver);
+            }
+        });
+        started.await.map_err(|_| transaction_ended())??;
+        Ok(Box::new(SqliteBatchWriter {
+            commands: Some(commands),
+        }))
     }
 
     async fn stream_query(
@@ -455,5 +714,46 @@ impl Connection for SqliteConnection {
     }
     async fn list_users(&self) -> AceResult<Vec<UserPrivilege>> {
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupts_running_query_and_reuses_connection() {
+        let connection = SqliteConnection::connect(&ConnectionInfo::default())
+            .await
+            .unwrap();
+        let token = CancelToken::new();
+        let stop = async {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            token.cancel();
+        };
+        let query = connection.execute(
+            "WITH RECURSIVE seq(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM seq WHERE i < 1000000000) SELECT sum(i) FROM seq",
+            QueryOptions::default(),
+            token.child(),
+        );
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(query, stop)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(AceError::Cancelled)));
+
+        let result = connection
+            .execute(
+                "SELECT 1 UNION ALL SELECT 2",
+                QueryOptions {
+                    max_rows: Some(1),
+                    ..Default::default()
+                },
+                CancelToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.rows, vec![vec![Value::I64(1)]]);
     }
 }

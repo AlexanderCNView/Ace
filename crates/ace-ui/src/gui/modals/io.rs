@@ -34,12 +34,13 @@ impl AceApp {
                 status,
                 export_entire_table,
                 entire_table,
-                running,
+                job,
                 progress,
                 ..
             } => {
                 let fmt_val = *format;
-                let running = *running;
+                let running = job.is_some();
+                let cancelling = job.as_ref().is_some_and(|job| job.cancel.is_cancelled());
                 let entire = *export_entire_table;
                 let can_entire = entire_table.is_some();
                 let filtered = entire_table
@@ -157,7 +158,6 @@ impl AceApp {
                             p,
                         ))
                         .when(running, |el| {
-                            let phase = progress.as_ref().map(|pr| pr.phase);
                             let done = progress.as_ref().map(|pr| pr.done).unwrap_or(0);
                             let total = progress.as_ref().and_then(|pr| pr.total);
                             let determinate = total.is_some_and(|n| n > 0);
@@ -166,14 +166,10 @@ impl AceApp {
                             } else {
                                 0.0
                             };
-                            let phase_label = match phase {
-                                Some(crate::gui::state::ExportPhase::Fetching) => {
-                                    t(Msg::ExportFetchingRows)
-                                }
-                                Some(crate::gui::state::ExportPhase::Writing) => {
-                                    t(Msg::ExportWritingFile)
-                                }
-                                None => t(Msg::Exporting),
+                            let phase_label = if cancelling {
+                                t(Msg::ExportCancelling)
+                            } else {
+                                t(Msg::Exporting)
                             };
                             let done_s = done.to_string();
                             let count_label = if let Some(n) = total {
@@ -234,7 +230,8 @@ impl AceApp {
                             Button::new("exp-close")
                                 .outline()
                                 .small()
-                                .label(t(Msg::Close))
+                                .label(t(if running { Msg::Cancel } else { Msg::Close }))
+                                .disabled(cancelling)
                                 .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))),
                         )
                         .child(
@@ -252,6 +249,7 @@ impl AceApp {
                 )
             }
 
+            ModalState::ImportCsv(dialog) => self.render_csv_import(dialog, p, cx),
             ModalState::ImportSql {
                 path,
                 running,
@@ -308,6 +306,13 @@ impl AceApp {
                     .w_full()
                     .justify_end()
                     .gap(px(8.))
+                    .when(self.active_tab().session.as_ref().is_some_and(|session| {
+                        session.selected_table.is_some()
+                    }), |row| {
+                        row.child(Button::new("imp-csv").ghost().with_size(CONTROL_SIZE)
+                            .label(t(Msg::ImportCsvFile)).disabled(*running)
+                            .on_click(cx.listener(|this, _, window, cx| this.open_csv_import(window, cx))))
+                    })
                     .child(
                         Button::new("imp-close")
                             .outline()

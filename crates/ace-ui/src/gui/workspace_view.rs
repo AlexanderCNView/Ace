@@ -2,6 +2,7 @@
 //! all 6 Database Views (Structure, Content, Relations, Triggers, Table Info, Query),
 //! and the collapsible bottom SQL Query Console.
 
+use crate::gui::content_edit::{content_row_range, has_next_content_page};
 use crate::gui::design::CONTROL_SIZE;
 use crate::gui::loading::{
     loading_inline_with_action, loading_pane, loading_pane_empty, loading_pane_with_action,
@@ -19,6 +20,7 @@ use crate::views::MainViewTab;
 use ace_driver::meta::ObjectKind;
 use ace_io::ExportFormat;
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::ScrollBounce;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, Input};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
@@ -31,6 +33,18 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::rc::Rc;
+
+enum SidebarRow {
+    Heading(SharedString),
+    Object {
+        name: SharedString,
+        kind: ObjectKind,
+        rows_estimate: Option<u64>,
+        section: &'static str,
+        pinned: bool,
+    },
+}
 
 #[cfg(windows)]
 fn tab_insert_marker(accent: Rgba) -> impl IntoElement {
@@ -416,6 +430,10 @@ impl AceApp {
         let active_tab = session.main_tab;
         let console_count = session.console.len();
         let is_sqlite = session.info.engine == ace_core::EngineKind::Sqlite;
+        let is_oracle = session.info.engine == ace_core::EngineKind::Oracle;
+        let capabilities = session.conn.capabilities();
+        let server_tools =
+            capabilities.process_list || capabilities.server_variables || capabilities.users;
 
         h_flex()
             .h(px(42.))
@@ -437,11 +455,16 @@ impl AceApp {
                         div().flex_1().min_w_0().child(
                             Select::new(&session.db_select)
                                 .with_size(CONTROL_SIZE)
-                                .placeholder(t(Msg::ChooseDatabase))
+                                .disabled(is_oracle && session.loading.objects())
+                                .placeholder(t(if is_oracle {
+                                    Msg::ChooseSchema
+                                } else {
+                                    Msg::ChooseDatabase
+                                }))
                                 .menu_width(px(220.)),
                         ),
                     )
-                    .when(!is_sqlite, |el| {
+                    .when(!is_sqlite && !is_oracle, |el| {
                         el.child(
                             Button::new("tb-add-db")
                                 .ghost()
@@ -469,7 +492,11 @@ impl AceApp {
                             .xsmall()
                             .loading(session.loading.objects())
                             .icon(Icon::new(Lucide::RefreshCw).size(px(12.)))
-                            .tooltip(t(Msg::RefreshDatabasesTables))
+                            .tooltip(t(if is_oracle {
+                                Msg::RefreshTables
+                            } else {
+                                Msg::RefreshDatabasesTables
+                            }))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.refresh_databases_and_tables(window, cx);
                             })),
@@ -575,12 +602,14 @@ impl AceApp {
                                 );
                             },
                         ))
-                        .item(toolbar_menu_item(
-                            t(Msg::ServerTools),
-                            Lucide::Activity,
-                            app.clone(),
-                            |this, window, cx| this.open_server_tools_modal(window, cx),
-                        ))
+                        .when(server_tools, |menu| {
+                            menu.item(toolbar_menu_item(
+                                t(Msg::ServerTools),
+                                Lucide::Activity,
+                                app.clone(),
+                                |this, window, cx| this.open_server_tools_modal(window, cx),
+                            ))
+                        })
                         .separator()
                         .item(toolbar_menu_item(
                             t(Msg::Disconnect),
@@ -599,163 +628,91 @@ impl AceApp {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let filter = session.object_filter.read(cx).value().to_string();
+        let filter = session.object_filter.read(cx).value();
         let db = session.object_schema().to_string();
-        let selected_table = session.selected_table.as_deref();
-        let sections = crate::gui::table_list_menu::partition_sidebar_objects(
+        let sections = super::table_list_menu::partition_sidebar_objects(
             &session.objects,
             &self.pinned_tables,
             &db,
             &filter,
         );
-        let pinned_objs = sections.pinned;
-        let tables = sections.tables;
-        let views = sections.views;
-        let routines = sections.routines;
-        let app = cx.entity();
+        let is_pinned =
+            |name: &str| super::table_list_menu::is_table_pinned(&self.pinned_tables, &db, name);
+        let selected_table = session.selected_table.clone();
+        let is_selected_pinned = selected_table.as_deref().is_some_and(is_pinned);
+        let mut rows = Vec::new();
 
-        let mut rows: Vec<AnyElement> = Vec::new();
-
-        let mut push_section = |title: SharedString,
-                                items: &[&ace_driver::meta::DatabaseObject],
-                                prefix: &'static str| {
+        for (title, items, section) in [
+            (Msg::SectionPinned, sections.pinned, "pin"),
+            (Msg::SectionTables, sections.tables, "tbl"),
+            (Msg::SectionViews, sections.views, "vw"),
+            (Msg::SectionRoutines, sections.routines, "fn"),
+        ] {
             if items.is_empty() {
-                return;
+                continue;
             }
-            rows.push(
-                div()
-                    .px(px(10.))
-                    .pt(px(8.))
-                    .pb(px(3.))
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_muted)
-                    .child(format!("{title} ({})", items.len()))
-                    .into_any_element(),
-            );
-            for obj in items {
-                let name = obj.name.clone();
-                let is_sel = selected_table == Some(name.as_str());
-                let is_pin = self
-                    .pinned_tables
-                    .iter()
-                    .any(|(d, t)| d == &db && t == &name);
-                let icon = match obj.kind {
-                    ObjectKind::View => Lucide::Eye,
-                    ObjectKind::Procedure | ObjectKind::Function => Lucide::Code,
-                    _ => Lucide::Table2,
-                };
-                let rows_hint = obj.rows_estimate.map(format_compact_count);
-                let click_name = name.clone();
-                let menu_name = name.clone();
-                let menu_db = db.clone();
-                let menu_kind = obj.kind;
-                let menu_pinned = is_pin;
-                let menu_app = app.clone();
-
-                rows.push(
-                    h_flex()
-                        .id(SharedString::from(format!("obj-{prefix}-{name}")))
-                        .h(px(25.))
-                        .w_full()
-                        .px(px(9.))
-                        .gap(px(7.))
-                        .items_center()
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .when(is_sel, |el| el.bg(p.selected_bg))
-                        .when(!is_sel, |el| el.hover(|h| h.bg(p.hover_bg)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_table(click_name.clone(), window, cx);
-                        }))
-                        .context_menu(move |menu, window, cx| {
-                            let current = menu_app
-                                .read(cx)
-                                .active_tab()
-                                .session
-                                .as_ref()
-                                .and_then(|s| s.selected_table.clone());
-                            if current.as_deref() != Some(menu_name.as_str()) {
-                                menu_app.update(cx, |this, cx| {
-                                    this.select_table(menu_name.clone(), window, cx);
-                                });
-                            }
-                            table_list_context_menu(
-                                menu,
-                                window,
-                                cx,
-                                menu_app.clone(),
-                                menu_db.clone(),
-                                menu_name.clone(),
-                                menu_kind,
-                                menu_pinned,
-                            )
-                        })
-                        .child(Icon::new(icon).size(px(12.)).text_color(if is_sel {
-                            p.accent
-                        } else {
-                            p.text_muted
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .text_xs()
-                                .when(is_sel, |el| {
-                                    el.font_weight(FontWeight::MEDIUM).text_color(p.text)
-                                })
-                                .when(!is_sel, |el| el.text_color(p.text_secondary))
-                                .child(name),
-                        )
-                        .when(is_pin && prefix != "pin", |el| {
-                            el.child(
-                                Icon::new(Lucide::Pin)
-                                    .size(px(10.))
-                                    .text_color(p.text_disabled),
-                            )
-                        })
-                        .when_some(rows_hint, |el, cnt| {
-                            el.child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(p.text_disabled)
-                                    .child(cnt),
-                            )
-                        })
-                        .into_any_element(),
-                );
-            }
-        };
-
-        push_section(t(Msg::SectionPinned), &pinned_objs, "pin");
-        push_section(t(Msg::SectionTables), &tables, "tbl");
-        push_section(t(Msg::SectionViews), &views, "vw");
-        push_section(t(Msg::SectionRoutines), &routines, "fn");
-
-        if rows.is_empty() {
-            rows.push(
-                div()
-                    .px(px(12.))
-                    .py(px(20.))
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child(if session.current_db.is_empty() {
-                        t(Msg::ChooseADatabaseAbove)
-                    } else if filter.is_empty() {
-                        t(Msg::NoTablesInDatabase)
-                    } else {
-                        t(Msg::NoMatchingObjects)
-                    })
-                    .into_any_element(),
-            );
+            rows.push(SidebarRow::Heading(
+                format!("{} ({})", t_str(title), items.len()).into(),
+            ));
+            rows.extend(items.into_iter().map(|obj| SidebarRow::Object {
+                name: obj.name.as_str().into(),
+                kind: obj.kind,
+                rows_estimate: obj.rows_estimate,
+                section,
+                pinned: is_pinned(&obj.name),
+            }));
         }
 
-        let is_selected_pinned = selected_table
-            .map(|t| self.pinned_tables.iter().any(|(d, n)| d == &db && n == t))
-            .unwrap_or(false);
+        let scroll = &session.object_list_scroll;
+        let object_list = if rows.is_empty() {
+            div()
+                .px(px(17.))
+                .py(px(20.))
+                .text_xs()
+                .text_color(p.text_muted)
+                .child(if session.current_db.is_empty() {
+                    t(Msg::ChooseADatabaseAbove)
+                } else if filter.is_empty() {
+                    t(Msg::NoTablesInDatabase)
+                } else {
+                    t(Msg::NoMatchingObjects)
+                })
+                .into_any_element()
+        } else {
+            let list = uniform_list(
+                "sidebar-object-list",
+                rows.len(),
+                cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                    rows[range]
+                        .iter()
+                        .map(|row| {
+                            div().h(px(26.)).w_full().child(render_sidebar_row(
+                                row,
+                                &db,
+                                selected_table.as_deref(),
+                                p,
+                                cx,
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .size_full()
+            .px(px(5.))
+            .pb(px(10.))
+            .with_sizing_behavior(ListSizingBehavior::Auto)
+            .track_scroll(scroll);
+            div()
+                .relative()
+                .size_full()
+                .child(ScrollBounce::new(
+                    "sidebar-object-scroll-bounce",
+                    scroll,
+                    list,
+                ))
+                .vertical_scrollbar(scroll)
+                .into_any_element()
+        };
 
         v_flex()
             .size_full()
@@ -774,23 +731,14 @@ impl AceApp {
                 ),
             )
             // Scrollable objects list (with scoped non-blocking loading indicator)
-            .child(
-                div().flex_1().min_h_0().w_full().child(loading_pane(
-                    "sidebar-objects-loading",
-                    session.loading.objects(),
-                    session.objects.is_empty(),
-                    t(Msg::LoadingTables),
-                    p,
-                    div().size_full().overflow_y_scrollbar().child(
-                        v_flex()
-                            .w_full()
-                            .px(px(5.))
-                            .pb(px(10.))
-                            .gap(px(1.))
-                            .children(rows),
-                    ),
-                )),
-            )
+            .child(div().flex_1().min_h_0().w_full().child(loading_pane(
+                "sidebar-objects-loading",
+                session.loading.objects(),
+                session.objects.is_empty(),
+                t(Msg::LoadingTables),
+                p,
+                object_list,
+            )))
             // Bottom action bar (+ Add Table, - Drop Table, Pin, Refresh, count)
             .child(
                 h_flex()
@@ -804,6 +752,7 @@ impl AceApp {
                     .border_color(p.border)
                     .child(
                         Button::new("tbl-add")
+                            .disabled(!session.supports_gui_mutations())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Plus).size(px(13.)))
@@ -814,6 +763,7 @@ impl AceApp {
                     )
                     .child(
                         Button::new("tbl-drop")
+                            .disabled(!session.supports_gui_mutations())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Minus).size(px(13.)))
@@ -939,6 +889,7 @@ impl AceApp {
                     .border_color(p.border)
                     .child(
                         Button::new("str-add-col")
+                            .disabled(!session.supports_gui_mutations())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Plus).size(px(12.)))
@@ -949,6 +900,7 @@ impl AceApp {
                     )
                     .child(
                         Button::new("str-edit-col")
+                            .disabled(struct_loading)
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Pencil).size(px(12.)))
@@ -959,6 +911,7 @@ impl AceApp {
                     )
                     .child(
                         Button::new("str-drop-col")
+                            .disabled(!session.supports_gui_mutations())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Minus).size(px(12.)))
@@ -1014,6 +967,7 @@ impl AceApp {
                     .border_color(p.border)
                     .child(
                         Button::new("idx-add")
+                            .disabled(!session.supports_gui_mutations())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Plus).size(px(12.)))
@@ -1024,6 +978,7 @@ impl AceApp {
                     )
                     .child(
                         Button::new("idx-drop")
+                            .disabled(!session.supports_gui_mutations())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Minus).size(px(12.)))
@@ -1064,9 +1019,13 @@ impl AceApp {
         let offset = session.page_offset;
         let page = session.page_size;
         let loaded = session.content_table.read(cx).delegate().row_count();
-        let total = session.row_count_label();
         let has_prev = page > 0 && offset > 0;
-        let has_next = page > 0 && loaded == page;
+        let has_next = has_next_content_page(
+            offset,
+            loaded,
+            page,
+            session.row_count.filter(|_| !session.row_count_is_estimate),
+        );
         let has_filter = session.where_clause.is_some();
         let content_loading = session.loading.content();
         let selected_rows = session
@@ -1246,6 +1205,7 @@ impl AceApp {
                         )
                         .child(
                             Button::new("cell-save")
+                                .disabled(!session.can_edit_content())
                                 .primary()
                                 .xsmall()
                                 .label(t(Msg::Save))
@@ -1255,6 +1215,7 @@ impl AceApp {
                         )
                         .child(
                             Button::new("cell-null")
+                                .disabled(!session.can_edit_content())
                                 .outline()
                                 .xsmall()
                                 .label("NULL")
@@ -1265,6 +1226,7 @@ impl AceApp {
                         )
                         .child(
                             Button::new("cell-expand")
+                                .disabled(!session.can_edit_content())
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(expand_icon).size(px(12.)))
@@ -1308,6 +1270,7 @@ impl AceApp {
                     .border_color(p.border)
                     .child(
                         Button::new("cnt-add-row")
+                            .disabled(!session.can_edit_content())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Plus).size(px(13.)))
@@ -1349,7 +1312,7 @@ impl AceApp {
                         Button::new("cnt-del-row")
                             .ghost()
                             .xsmall()
-                            .disabled(selected_rows == 0)
+                            .disabled(selected_rows == 0 || !session.can_edit_content())
                             .icon(Icon::new(Lucide::Minus).size(px(13.)))
                             .tooltip(t(Msg::Delete))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1358,6 +1321,7 @@ impl AceApp {
                     )
                     .child(
                         Button::new("cnt-dup-row")
+                            .disabled(!session.can_edit_content())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Copy).size(px(12.)))
@@ -1426,18 +1390,7 @@ impl AceApp {
                             .px(px(6.))
                             .text_size(px(11.))
                             .text_color(p.text_secondary)
-                            .child(if loaded == 0 {
-                                tf(Msg::RowsOfTotalZero, &[("total", &total.to_string())])
-                            } else {
-                                tf(
-                                    Msg::RowsOfTotal,
-                                    &[
-                                        ("start", &(offset + 1).to_string()),
-                                        ("end", &(offset + loaded).to_string()),
-                                        ("total", &total.to_string()),
-                                    ],
-                                )
-                            }),
+                            .child(content_row_range(offset, loaded, session.row_count)),
                     )
                     .child(
                         Button::new("cnt-next")
@@ -1504,6 +1457,7 @@ impl AceApp {
                     .border_color(p.border)
                     .child(
                         Button::new("rel-add")
+                            .disabled(!session.supports_gui_mutations())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Plus).size(px(12.)))
@@ -1514,6 +1468,7 @@ impl AceApp {
                     )
                     .child(
                         Button::new("rel-drop")
+                            .disabled(!session.supports_gui_mutations())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Minus).size(px(12.)))
@@ -1588,6 +1543,7 @@ impl AceApp {
                     .border_color(p.border)
                     .child(
                         Button::new("trg-add")
+                            .disabled(!session.supports_gui_mutations())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Plus).size(px(12.)))
@@ -1598,6 +1554,7 @@ impl AceApp {
                     )
                     .child(
                         Button::new("trg-drop")
+                            .disabled(!session.supports_gui_mutations())
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(Lucide::Minus).size(px(12.)))
@@ -1715,6 +1672,7 @@ impl AceApp {
                                     .gap(px(6.))
                                     .child(
                                         Button::new("info-rename")
+                                            .disabled(!session.supports_gui_mutations())
                                             .outline()
                                             .xsmall()
                                             .label(t(Msg::RenameEllipsis))
@@ -1722,7 +1680,7 @@ impl AceApp {
                                                 this.open_rename_table_modal(window, cx);
                                             })),
                                     )
-                                    .when(!is_sqlite, |el| {
+                                    .when(!is_sqlite && session.supports_gui_mutations(), |el| {
                                         el.child(
                                             Button::new("info-optimize")
                                                 .outline()
@@ -1765,6 +1723,7 @@ impl AceApp {
                                     })
                                     .child(
                                         Button::new("info-truncate")
+                                            .disabled(!session.supports_gui_mutations())
                                             .danger()
                                             .xsmall()
                                             .label(t(Msg::TruncateEllipsis))
@@ -1810,7 +1769,7 @@ impl AceApp {
                                     .unwrap_or_else(|| "—".into()),
                                 p,
                             ))
-                            .when(!is_sqlite, |el| {
+                            .when(!is_sqlite && session.supports_gui_mutations(), |el| {
                                 el.child(
                                     h_flex()
                                         .w_full()
@@ -1990,6 +1949,18 @@ impl AceApp {
                                 this.run_custom_query(false, window, cx);
                             })),
                     )
+                    .when_some(session.query_cancel.as_ref(), |toolbar, cancel| {
+                        toolbar.child(
+                            Button::new("qry-stop")
+                                .outline()
+                                .xsmall()
+                                .label(t(Msg::StopQuery))
+                                .disabled(cancel.is_cancelled())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_editor_query(cx);
+                                })),
+                        )
+                    })
                     .child(div().w(px(1.)).h(px(16.)).bg(p.hairline))
                     .child(
                         Button::new("qry-format")
@@ -2003,6 +1974,7 @@ impl AceApp {
                     )
                     .child(
                         Button::new("qry-explain")
+                            .disabled(query_loading || !session.conn.capabilities().explain)
                             .ghost()
                             .xsmall()
                             .label("EXPLAIN")
@@ -2133,32 +2105,42 @@ impl AceApp {
                 )
             })
             .child(if let Some(err) = query_error {
-                v_flex()
+                div()
                     .flex_1()
-                    .p(px(16.))
-                    .gap(px(8.))
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
                     .child(
-                        h_flex()
-                            .p(px(12.))
-                            .gap(px(8.))
-                            .items_start()
-                            .rounded(px(8.))
-                            .bg(p.danger_subtle)
-                            .border_1()
-                            .border_color(p.danger)
-                            .child(
-                                Icon::new(Lucide::CircleAlert)
-                                    .size(px(15.))
-                                    .text_color(p.danger),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .font_family("Menlo")
-                                    .text_color(p.danger)
-                                    .child(err),
-                            ),
+                        div().w_full().p(px(16.)).child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .p(px(12.))
+                                .gap(px(8.))
+                                .items_start()
+                                .rounded(px(8.))
+                                .bg(p.danger_subtle)
+                                .border_1()
+                                .border_color(p.danger)
+                                .child(
+                                    div().flex_shrink_0().child(
+                                        Icon::new(Lucide::CircleAlert)
+                                            .size(px(15.))
+                                            .text_color(p.danger),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .font_family("Menlo")
+                                        .text_color(p.danger)
+                                        .child(err),
+                                ),
+                        ),
                     )
                     .into_any_element()
             } else {
@@ -2190,7 +2172,9 @@ impl AceApp {
                                     Button::new("qres-delete")
                                         .ghost()
                                         .xsmall()
-                                        .disabled(selected_rows == 0)
+                                        .disabled(
+                                            selected_rows == 0 || !session.supports_gui_mutations(),
+                                        )
                                         .icon(Icon::new(Lucide::Trash).size(px(11.)))
                                         .label(t(Msg::Delete))
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2587,9 +2571,11 @@ impl AceApp {
                     .overflow_y_scrollbar()
                     .child(v_flex().w_full().p(px(8.)).gap(px(4.)).children(
                         filtered.into_iter().map(|entry| {
+                            let entry = Rc::new(entry);
                             let ts = entry.timestamp.format("%H:%M:%S").to_string();
                             let has_err = entry.error.is_some();
-                            let sql_click = entry.sql.clone();
+                            let entry_to_open = entry.clone();
+                            let entry_to_copy = entry.clone();
                             v_flex()
                                 .id(SharedString::from(format!("con-row-{}", entry.id)))
                                 .w_full()
@@ -2601,9 +2587,23 @@ impl AceApp {
                                 .hover(|h| h.bg(p.hover_bg))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.load_sql_into_editor(sql_click.clone(), window, cx);
+                                    this.load_sql_into_editor(
+                                        entry_to_open.sql.clone(),
+                                        window,
+                                        cx,
+                                    );
                                     this.set_main_tab(MainViewTab::CustomQuery, cx);
                                 }))
+                                .context_menu(move |menu, _, _| {
+                                    let record = entry_to_copy.as_text();
+                                    menu.item(PopupMenuItem::new(t(Msg::Copy)).on_click(
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                record.clone(),
+                                            ));
+                                        },
+                                    ))
+                                })
                                 .child(
                                     h_flex()
                                         .gap(px(8.))
@@ -2619,7 +2619,7 @@ impl AceApp {
                                                 div()
                                                     .text_size(px(10.))
                                                     .text_color(p.accent)
-                                                    .child(entry.database),
+                                                    .child(entry.database.clone()),
                                             )
                                         })
                                         .child(
@@ -2634,9 +2634,9 @@ impl AceApp {
                                         .text_size(px(11.))
                                         .font_family("Menlo")
                                         .text_color(p.text)
-                                        .child(entry.sql),
+                                        .child(entry.sql.clone()),
                                 )
-                                .when_some(entry.error, |el, err| {
+                                .when_some(entry.error.clone(), |el, err| {
                                     el.child(
                                         div().text_size(px(11.)).text_color(p.danger).child(err),
                                     )
@@ -2783,6 +2783,12 @@ fn table_list_context_menu(
     kind: ObjectKind,
     is_pinned: bool,
 ) -> gpui_kit::component::menu::PopupMenu {
+    let supports_mutations = app
+        .read(cx)
+        .active_tab()
+        .session
+        .as_ref()
+        .is_some_and(WorkspaceSession::supports_gui_mutations);
     let is_table = kind == ObjectKind::Table;
     let is_relation = matches!(kind, ObjectKind::Table | ObjectKind::View);
     let pin_label = if is_pinned {
@@ -2812,11 +2818,17 @@ fn table_list_context_menu(
             });
         }
     }))
-    .item(xsmall_popup_item(t(Msg::RenameTableEllipsis)).on_click(act(
-        app.clone(),
-        table.clone(),
-        |this, table, window, cx| this.open_rename_table_modal_for(table, window, cx),
-    )))
+    .item(
+        xsmall_popup_item(t(Msg::RenameTableEllipsis))
+            .disabled(!supports_mutations)
+            .on_click(act(
+                app.clone(),
+                table.clone(),
+                |this, table, window, cx| {
+                    this.open_rename_table_modal_for(table, window, cx);
+                },
+            )),
+    )
     .item(
         xsmall_popup_item(t(Msg::DuplicateTableEllipsis))
             .disabled(!is_table)
@@ -2829,14 +2841,14 @@ fn table_list_context_menu(
     .separator()
     .item(
         xsmall_popup_item(t(Msg::TruncateTableEllipsis))
-            .disabled(!is_table)
+            .disabled(!is_table || !supports_mutations)
             .on_click(act(app.clone(), table.clone(), |this, table, _, cx| {
                 this.request_truncate_table(table, cx)
             })),
     )
     .item(
         xsmall_popup_item(t(Msg::DeleteTableEllipsis))
-            .disabled(!is_relation)
+            .disabled(!is_relation || !supports_mutations)
             .on_click(act(app.clone(), table.clone(), |this, table, _, cx| {
                 this.request_drop_table(table, cx)
             })),
@@ -2936,4 +2948,116 @@ fn table_list_context_menu(
                 this.show_or_copy_create_table_syntax(table, true, window, cx);
             })),
     )
+}
+
+fn render_sidebar_row(
+    row: &SidebarRow,
+    db: &str,
+    selected_table: Option<&str>,
+    p: Palette,
+    cx: &mut Context<AceApp>,
+) -> AnyElement {
+    let (name, kind, rows_estimate, section, pinned) = match row {
+        SidebarRow::Heading(title) => {
+            return div()
+                .px(px(10.))
+                .pt(px(8.))
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_muted)
+                .child(title.clone())
+                .into_any_element();
+        }
+        SidebarRow::Object {
+            name,
+            kind,
+            rows_estimate,
+            section,
+            pinned,
+        } => (name, *kind, *rows_estimate, *section, *pinned),
+    };
+    let selected = selected_table == Some(name.as_ref());
+    let icon = match kind {
+        ObjectKind::View => Lucide::Eye,
+        ObjectKind::Procedure | ObjectKind::Function => Lucide::Code,
+        _ => Lucide::Table2,
+    };
+    let click_name = name.clone();
+    let menu_name = name.clone();
+    let menu_db = db.to_string();
+    let app = cx.entity();
+
+    h_flex()
+        .id(SharedString::from(format!("obj-{section}-{name}")))
+        .h(px(25.))
+        .w_full()
+        .px(px(9.))
+        .gap(px(7.))
+        .items_center()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .when(selected, |el| el.bg(p.selected_bg))
+        .when(!selected, |el| el.hover(|h| h.bg(p.hover_bg)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.select_table(click_name.to_string(), window, cx);
+        }))
+        .context_menu(move |menu, window, cx| {
+            let is_selected = app
+                .read(cx)
+                .active_tab()
+                .session
+                .as_ref()
+                .and_then(|s| s.selected_table.as_deref())
+                == Some(menu_name.as_ref());
+            if !is_selected {
+                app.update(cx, |this, cx| {
+                    this.select_table(menu_name.to_string(), window, cx);
+                });
+            }
+            table_list_context_menu(
+                menu,
+                window,
+                cx,
+                app.clone(),
+                menu_db.clone(),
+                menu_name.to_string(),
+                kind,
+                pinned,
+            )
+        })
+        .child(Icon::new(icon).size(px(12.)).text_color(if selected {
+            p.accent
+        } else {
+            p.text_muted
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_xs()
+                .when(selected, |el| {
+                    el.font_weight(FontWeight::MEDIUM).text_color(p.text)
+                })
+                .when(!selected, |el| el.text_color(p.text_secondary))
+                .child(name.clone()),
+        )
+        .when(pinned && section != "pin", |el| {
+            el.child(
+                Icon::new(Lucide::Pin)
+                    .size(px(10.))
+                    .text_color(p.text_disabled),
+            )
+        })
+        .when_some(rows_estimate.map(format_compact_count), |el, count| {
+            el.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(p.text_disabled)
+                    .child(count),
+            )
+        })
+        .into_any_element()
 }

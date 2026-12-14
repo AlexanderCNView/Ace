@@ -4,10 +4,13 @@
 use crate::gui::console::ConsoleLog;
 use crate::gui::data_grid::GridCell;
 use crate::gui::sql_complete::ColumnHint;
+use crate::gui::state::EntireTableExport;
 use crate::i18n::{t_str, tf, Msg};
 use ace_core::{
     parse_connection_string, AceError, AceResult, ConnectionInfo, ConnectionMethod, EngineKind,
+    Value,
 };
+use ace_driver::connection::BatchWriter;
 use ace_driver::dialect::Dialect;
 use ace_driver::meta::{
     ColumnMeta, DatabaseObject, ForeignKeyMeta, IndexMeta, ProcessInfo, ServerInfo, TableMeta,
@@ -16,7 +19,7 @@ use ace_driver::meta::{
 use ace_driver::query::{CancelToken, QueryOptions};
 use ace_driver::result::{QueryResult, StreamingQueryResult};
 use ace_driver::{Connection, DriverRegistry};
-use ace_io::{ExportFormat, ExportOptions};
+use ace_io::{AtomicExport, ExportFormat};
 use ace_net::SshTunnel;
 use ace_sql::{apply_catalog_result, catalog_queries, initial_catalog, DdlCatalog};
 use parking_lot::RwLock;
@@ -43,6 +46,7 @@ pub fn tokio_rt() -> &'static Runtime {
 pub fn registry() -> DriverRegistry {
     let mut reg = DriverRegistry::new();
     reg.register(ace_mysql::driver());
+    reg.register(ace_oracle::driver());
     reg.register(ace_postgres::driver());
     reg.register(ace_sqlite::driver());
     reg
@@ -125,7 +129,7 @@ impl Connection for LoggedConnection {
     }
 
     async fn use_database(&self, name: &str) -> AceResult<()> {
-        let sql = format!("USE {}", self.inner.dialect().quote_ident(name));
+        let sql = self.inner.dialect().use_database_sql(name);
         let started = Instant::now();
         let res = self.inner.use_database(name).await;
         if res.is_ok() {
@@ -205,6 +209,49 @@ impl Connection for LoggedConnection {
             res.as_ref().err().map(|e| e.to_string()),
         );
         res
+    }
+
+    async fn execute_single(
+        &self,
+        sql: &str,
+        options: QueryOptions,
+        cancel: CancelToken,
+    ) -> AceResult<QueryResult> {
+        let started = Instant::now();
+        let result = self.inner.execute_single(sql, options, cancel).await;
+        self.console.push(
+            self.db_label(),
+            sql.trim().to_owned(),
+            started.elapsed().as_millis() as u64,
+            result.as_ref().err().map(|e| e.to_string()),
+        );
+        result
+    }
+
+    async fn execute_bound(
+        &self,
+        sql: &str,
+        params: &[Value],
+        options: QueryOptions,
+        cancel: CancelToken,
+    ) -> AceResult<QueryResult> {
+        self.inner.execute_bound(sql, params, options, cancel).await
+    }
+
+    async fn begin_batch_writer(&self) -> AceResult<Box<dyn BatchWriter + '_>> {
+        self.inner.begin_batch_writer().await
+    }
+
+    async fn execute_ddl_transaction(&self, statements: &[String]) -> AceResult<()> {
+        let started = Instant::now();
+        let result = self.inner.execute_ddl_transaction(statements).await;
+        self.console.push(
+            self.db_label(),
+            statements.join(";\n"),
+            started.elapsed().as_millis() as u64,
+            result.as_ref().err().map(|error| error.to_string()),
+        );
+        result
     }
 
     async fn stream_query(
@@ -301,7 +348,7 @@ pub async fn load_ddl_catalog(conn: &Arc<dyn Connection>, engine: EngineKind) ->
     catalog
 }
 
-async fn open_raw_connection(
+pub(crate) async fn open_raw_connection(
     info: &ConnectionInfo,
 ) -> AceResult<(Arc<dyn Connection>, Option<SshTunnel>)> {
     let mut info = info.clone();
@@ -340,6 +387,7 @@ async fn open_raw_connection(
 pub async fn connect_session(
     info: &ConnectionInfo,
     console: ConsoleLog,
+    oracle_schema: Option<&str>,
 ) -> AceResult<ConnectedBundle> {
     let (raw_conn, tunnel) = open_raw_connection(info).await?;
     let initial_db = info.database.clone().unwrap_or_default();
@@ -350,6 +398,13 @@ pub async fn connect_session(
         tunnel,
     ));
     let conn: Arc<dyn Connection> = logged.clone();
+
+    if let Some(schema) = oracle_schema {
+        if let Err(error) = conn.use_database(schema).await {
+            let _ = conn.close().await;
+            return Err(error);
+        }
+    }
 
     let server_info = conn.server_info().await.ok();
     let databases = conn.list_databases().await.unwrap_or_default();
@@ -365,7 +420,7 @@ pub async fn connect_session(
     let current_schema = catalog.schema;
 
     if !current_db.is_empty()
-        && info.engine != EngineKind::Sqlite
+        && !matches!(info.engine, EngineKind::Sqlite | EngineKind::Oracle)
         && !info.engine.is_postgres_family()
     {
         let _ = conn.use_database(&current_db).await;
@@ -430,85 +485,22 @@ pub async fn fetch_database_columns(
         return map;
     }
 
-    match engine {
+    // 每种引擎返回同样的五列：表、列、类型、可空（YES/Y）、键（MySQL 的 COLUMN_KEY）。
+    let sql = match engine {
         EngineKind::Mysql | EngineKind::MariaDb => {
-            let escaped = namespace.replace('\\', "\\\\").replace('\'', "\\'");
-            let sql = format!(
-                "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, COLUMN_KEY, IS_NULLABLE \
-                 FROM information_schema.COLUMNS \
-                 WHERE TABLE_SCHEMA = '{escaped}' \
-                 ORDER BY TABLE_NAME, ORDINAL_POSITION"
-            );
-            if let Ok(res) = raw_conn
-                .execute(
-                    &sql,
-                    QueryOptions {
-                        max_rows: Some(50_000),
-                        ..Default::default()
-                    },
-                    CancelToken::new(),
-                )
-                .await
-            {
-                for row in res.rows {
-                    let tbl = row.first().map(|v| v.to_string()).unwrap_or_default();
-                    let col = row.get(1).map(|v| v.to_string()).unwrap_or_default();
-                    if tbl.is_empty() || col.is_empty() {
-                        continue;
-                    }
-                    let dtype = row.get(2).map(|v| v.to_string()).unwrap_or_default();
-                    let key = row.get(3).map(|v| v.to_string()).unwrap_or_default();
-                    let nullable = row
-                        .get(4)
-                        .map(|v| v.to_string().eq_ignore_ascii_case("YES"))
-                        .unwrap_or(true);
-                    map.entry(tbl).or_default().push(ColumnHint {
-                        name: col,
-                        data_type: dtype,
-                        primary_key: key.contains("PRI"),
-                        nullable,
-                    });
-                }
-            }
+            "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY \
+             FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? \
+             ORDER BY TABLE_NAME, ORDINAL_POSITION"
         }
         EngineKind::Postgres | EngineKind::Kingbase => {
-            let escaped = namespace.replace('\'', "''");
-            let sql = format!(
-                "SELECT table_name::text, column_name::text, data_type::text, is_nullable::text \
-                 FROM information_schema.columns \
-                 WHERE table_schema = '{escaped}' \
-                 ORDER BY table_name, ordinal_position"
-            );
-            if let Ok(res) = raw_conn
-                .execute(
-                    &sql,
-                    QueryOptions {
-                        max_rows: Some(50_000),
-                        ..Default::default()
-                    },
-                    CancelToken::new(),
-                )
-                .await
-            {
-                for row in res.rows {
-                    let tbl = row.first().map(|v| v.to_string()).unwrap_or_default();
-                    let col = row.get(1).map(|v| v.to_string()).unwrap_or_default();
-                    if tbl.is_empty() || col.is_empty() {
-                        continue;
-                    }
-                    let dtype = row.get(2).map(|v| v.to_string()).unwrap_or_default();
-                    let nullable = row
-                        .get(3)
-                        .map(|v| v.to_string().eq_ignore_ascii_case("YES"))
-                        .unwrap_or(true);
-                    map.entry(tbl).or_default().push(ColumnHint {
-                        name: col,
-                        data_type: dtype,
-                        primary_key: false,
-                        nullable,
-                    });
-                }
-            }
+            "SELECT table_name::text, column_name::text, data_type::text, is_nullable::text, '' \
+             FROM information_schema.columns WHERE table_schema = $1::text \
+             ORDER BY table_name, ordinal_position"
+        }
+        EngineKind::Oracle => {
+            "SELECT table_name, column_name, data_type, nullable, '' \
+             FROM SYS.ALL_TAB_COLUMNS WHERE owner = :1 \
+             ORDER BY table_name, column_id"
         }
         EngineKind::Sqlite => {
             for tbl in table_names.iter().take(200) {
@@ -517,9 +509,36 @@ pub async fn fetch_database_columns(
                     map.insert(tbl.clone(), cols);
                 }
             }
+            return map;
         }
+    };
+    let Ok(res) = raw_conn
+        .execute_bound(
+            sql,
+            &[Value::from(namespace)],
+            QueryOptions {
+                max_rows: Some(50_000),
+                ..Default::default()
+            },
+            CancelToken::new(),
+        )
+        .await
+    else {
+        return map;
+    };
+    for row in res.rows {
+        let text = |index: usize| row.get(index).map(|v| v.to_string()).unwrap_or_default();
+        let (tbl, col) = (text(0), text(1));
+        if tbl.is_empty() || col.is_empty() {
+            continue;
+        }
+        map.entry(tbl).or_default().push(ColumnHint {
+            name: col,
+            data_type: text(2),
+            nullable: matches!(text(3).to_ascii_uppercase().as_str(), "YES" | "Y"),
+            primary_key: text(4).contains("PRI"),
+        });
     }
-
     map
 }
 
@@ -627,50 +646,56 @@ pub async fn fetch_table_page(
 
 const EXPORT_TABLE_PAGE_SIZE: usize = 1000;
 
-/// Fetch every row of a table, walking `fetch_page` until a short page is returned.
-pub async fn fetch_all_table_rows(
+pub async fn export_table(
     conn: &Arc<dyn Connection>,
-    database: &str,
-    table: &str,
-    order_by: Option<&str>,
-    where_clause: Option<&str>,
-    known_total: Option<u64>,
+    path: &str,
+    spec: EntireTableExport,
+    format: ExportFormat,
+    cancel: CancelToken,
     mut on_progress: impl FnMut(u64, Option<u64>),
-) -> AceResult<QueryResult> {
-    let total = match known_total {
-        Some(n) => Some(n),
-        None => conn
-            .count_rows(database, table, where_clause, CancelToken::new())
-            .await
-            .ok(),
-    };
-    on_progress(0, total);
+) -> AceResult<u64> {
+    let path = PathBuf::from(expand_home(path));
+    let mut writer = None;
     let mut offset = 0usize;
-    let mut acc: Option<QueryResult> = None;
     loop {
+        if cancel.is_cancelled() {
+            return Err(AceError::Cancelled);
+        }
         let page = conn
             .fetch_page(
-                database,
-                table,
-                where_clause,
-                order_by,
+                &spec.database,
+                &spec.table,
+                spec.where_clause.as_deref(),
+                spec.order_by.as_deref(),
                 EXPORT_TABLE_PAGE_SIZE,
                 offset,
-                CancelToken::new(),
+                cancel.child(),
             )
             .await?;
-        let n = page.rows.len();
-        match &mut acc {
-            None => acc = Some(page),
-            Some(acc) => acc.rows.extend(page.rows),
-        }
-        offset += n;
-        on_progress(offset as u64, total);
-        if n < EXPORT_TABLE_PAGE_SIZE {
-            break;
+        let rows = page.rows.len();
+        let end = rows < EXPORT_TABLE_PAGE_SIZE || format == ExportFormat::Dot;
+        let path = path.clone();
+        let table = spec.table.clone();
+        let dialect = conn.dialect();
+        let cancel = cancel.child();
+        (writer, offset) = tokio::task::spawn_blocking(move || {
+            let mut output = match writer {
+                Some(output) => output,
+                None => AtomicExport::new(&path, page.columns, Some(&table), dialect, format)?,
+            };
+            output.write_page(&page.rows, &cancel, |_| {})?;
+            if end {
+                return Ok::<_, AceError>((None, output.finish(&cancel)? as usize));
+            }
+            Ok((Some(output), offset + rows))
+        })
+        .await
+        .map_err(|error| AceError::Io(error.to_string()))??;
+        on_progress(offset as u64, spec.total_count);
+        if end {
+            return Ok(offset as u64);
         }
     }
-    Ok(acc.unwrap_or_else(QueryResult::empty))
 }
 
 pub async fn fetch_structure(
@@ -874,19 +899,41 @@ pub async fn run_sql_multi(
             statement_count: 0,
         });
     }
-    let count = statements.len();
     let results = conn
         .execute_many(&statements, QueryOptions::default(), cancel.child())
         .await?;
+    Ok(query_output(statements, results))
+}
+
+pub async fn run_explain(
+    conn: &Arc<dyn Connection>,
+    sql: &str,
+    cancel: CancelToken,
+) -> AceResult<MultiQueryOutput> {
+    let result = conn
+        .execute_single(
+            sql,
+            QueryOptions {
+                max_rows: Some(2000),
+                ..Default::default()
+            },
+            cancel,
+        )
+        .await?;
+    Ok(query_output(vec![sql.to_owned()], vec![result]))
+}
+
+fn query_output(statements: Vec<String>, results: Vec<QueryResult>) -> MultiQueryOutput {
+    let statement_count = statements.len();
     let total_affected = results.iter().map(|r| r.affected_rows).sum();
     let total_duration_ms = results.iter().map(|r| r.duration_ms).sum();
-    Ok(MultiQueryOutput {
+    MultiQueryOutput {
         results,
         statements,
         total_affected,
         total_duration_ms,
-        statement_count: count,
-    })
+        statement_count,
+    }
 }
 
 pub async fn exec_single_sql(conn: &Arc<dyn Connection>, sql: &str) -> AceResult<QueryResult> {
@@ -894,38 +941,22 @@ pub async fn exec_single_sql(conn: &Arc<dyn Connection>, sql: &str) -> AceResult
         .await
 }
 
-pub async fn export_data(
-    path: &str,
-    result: &QueryResult,
-    table: Option<&str>,
-    format: ExportFormat,
-) -> AceResult<u64> {
-    export_data_with_progress(path, result, table, format, |_, _| {}).await
-}
-
 pub async fn export_data_with_progress(
     path: &str,
-    result: &QueryResult,
-    table: Option<&str>,
+    result: QueryResult,
+    table: Option<String>,
+    dialect: Arc<dyn Dialect>,
     format: ExportFormat,
-    mut on_progress: impl FnMut(u64, u64) + Send + 'static,
+    cancel: CancelToken,
+    mut on_progress: impl FnMut(u64, Option<u64>) + Send + 'static,
 ) -> AceResult<u64> {
-    let path_str = expand_home(path);
-    let opts = ExportOptions {
-        format,
-        gzip: false,
-        ..Default::default()
-    };
-    let result = result.clone();
-    let table = table.map(|s| s.to_string());
+    let path = PathBuf::from(expand_home(path));
     tokio::task::spawn_blocking(move || {
-        ace_io::export_query_result_with_progress(
-            Path::new(&path_str),
-            &result,
-            table.as_deref(),
-            &opts,
-            &mut on_progress,
-        )
+        let total = Some(result.rows.len() as u64);
+        let mut writer =
+            AtomicExport::new(&path, result.columns, table.as_deref(), dialect, format)?;
+        writer.write_page(&result.rows, &cancel, |done| on_progress(done, total))?;
+        writer.finish(&cancel)
     })
     .await
     .map_err(|e| AceError::Io(e.to_string()))?
@@ -1106,13 +1137,21 @@ mod query_limit_tests {
         let conn: Arc<dyn Connection> =
             Arc::new(ace_sqlite::SqliteConnection::connect(&info).await.unwrap());
         run_sql_multi(&conn, "CREATE TABLE sample (id INTEGER); WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<2501) INSERT INTO sample SELECT n FROM numbers;", CancelToken::new()).await.unwrap();
-        let result = run_sql_multi(&conn, "SELECT * FROM sample ORDER BY id", CancelToken::new())
-            .await
-            .unwrap();
+        let result = run_sql_multi(
+            &conn,
+            "SELECT * FROM sample ORDER BY id",
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(result.results[0].rows.len(), 2501);
-        let limited = run_sql_multi(&conn, "SELECT * FROM sample ORDER BY id LIMIT 3", CancelToken::new())
-            .await
-            .unwrap();
+        let limited = run_sql_multi(
+            &conn,
+            "SELECT * FROM sample ORDER BY id LIMIT 3",
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(limited.results[0].rows.len(), 3);
 
         let console = ConsoleLog::new();
@@ -1122,9 +1161,18 @@ mod query_limit_tests {
             "main".into(),
             None,
         ));
-        let page = fetch_table_page(&conn, "main", "sample", 3, 3, Some("id"), None, CancelToken::new())
-            .await
-            .unwrap();
+        let page = fetch_table_page(
+            &conn,
+            "main",
+            "sample",
+            3,
+            3,
+            Some("id"),
+            None,
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(page.raw_result.rows.len(), 3);
         assert_eq!(page.raw_result.rows[0][0], Value::I64(4));
         assert_eq!(page.total_count, None);
@@ -1134,13 +1182,31 @@ mod query_limit_tests {
             "a page should only execute its limited SELECT"
         );
         assert!(!console.as_text().to_uppercase().contains("COUNT("));
-        let tail = fetch_table_page(&conn, "main", "sample", 1000, 2000, Some("id"), None, CancelToken::new())
-            .await
-            .unwrap();
+        let tail = fetch_table_page(
+            &conn,
+            "main",
+            "sample",
+            1000,
+            2000,
+            Some("id"),
+            None,
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(tail.total_count, Some(2501));
-        let empty = fetch_table_page(&conn, "main", "sample", 1000, 3000, None, None, CancelToken::new())
-            .await
-            .unwrap();
+        let empty = fetch_table_page(
+            &conn,
+            "main",
+            "sample",
+            1000,
+            3000,
+            None,
+            None,
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(empty.total_count, None);
         let all = fetch_table_page(
             &conn,
@@ -1165,6 +1231,73 @@ mod query_limit_tests {
 mod export_path_tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn exports_filtered_sorted_pages_and_preserves_file_on_cancel() {
+        let conn = ace_sqlite::driver()
+            .connect(&ConnectionInfo {
+                engine: EngineKind::Sqlite,
+                ..ConnectionInfo::default()
+            })
+            .await
+            .unwrap();
+        exec_single_sql(&conn, "CREATE TABLE items (n INTEGER PRIMARY KEY)")
+            .await
+            .unwrap();
+        exec_single_sql(
+            &conn,
+            "WITH RECURSIVE numbers(n) AS (
+                 SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < 2500
+             ) INSERT INTO items SELECT n FROM numbers",
+        )
+        .await
+        .unwrap();
+
+        let path = std::env::temp_dir().join(format!("ace-export-{}.csv", Uuid::new_v4()));
+        let spec = EntireTableExport {
+            database: "main".into(),
+            table: "items".into(),
+            where_clause: Some("n > 400".into()),
+            order_by: Some("n DESC".into()),
+            total_count: None,
+        };
+        let path_str = path.to_str().unwrap();
+        let mut pages = Vec::new();
+        let written = export_table(
+            &conn,
+            path_str,
+            spec.clone(),
+            ExportFormat::Csv,
+            CancelToken::new(),
+            |done, _| pages.push(done),
+        )
+        .await
+        .unwrap();
+        assert_eq!(written, 2100);
+        assert_eq!(pages, [1000, 2000, 2100]);
+        let expected = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(expected.lines().next(), Some("n"));
+        assert_eq!(expected.lines().nth(1), Some("2500"));
+        assert_eq!(expected.lines().last(), Some("401"));
+
+        let cancel = CancelToken::new();
+        let result = export_table(
+            &conn,
+            path_str,
+            spec,
+            ExportFormat::Csv,
+            cancel.child(),
+            |done, _| {
+                if done == 1000 {
+                    cancel.cancel();
+                }
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(AceError::Cancelled)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn expand_home_uses_userprofile_style_home() {

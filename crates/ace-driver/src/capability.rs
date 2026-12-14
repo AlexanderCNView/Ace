@@ -21,6 +21,7 @@ pub struct Capabilities {
     pub json_type: bool,
     pub fulltext: bool,
     pub events: bool,
+    pub multi_row_insert: bool,
 }
 
 impl Capabilities {
@@ -44,6 +45,7 @@ impl Capabilities {
             json_type: true,
             fulltext: true,
             events: true,
+            multi_row_insert: true,
         }
     }
 
@@ -67,6 +69,7 @@ impl Capabilities {
             json_type: true,
             fulltext: false,
             events: false,
+            multi_row_insert: true,
         }
     }
 
@@ -90,6 +93,7 @@ impl Capabilities {
             json_type: true,
             fulltext: true,
             events: false,
+            multi_row_insert: true,
         }
     }
 }

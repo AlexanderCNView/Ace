@@ -4,6 +4,7 @@ members = [
     "crates/ace-core",
     "crates/ace-driver",
     "crates/ace-mysql",
+    "crates/ace-oracle",
     "crates/ace-postgres",
     "crates/ace-sqlite",
     "crates/ace-sql",
@@ -31,6 +32,7 @@ rust-version = "1.100"
 ace-core = { path = "crates/ace-core" }
 ace-driver = { path = "crates/ace-driver" }
 ace-mysql = { path = "crates/ace-mysql" }
+ace-oracle = { path = "crates/ace-oracle" }
 ace-postgres = { path = "crates/ace-postgres" }
 ace-sqlite = { path = "crates/ace-sqlite" }
 ace-sql = { path = "crates/ace-sql" }
@@ -58,6 +60,7 @@ semver = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 sqlformat = "0.2"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process", "signal", "fs"] }
@@ -69,6 +72,9 @@ axum = "0.8"
 sha2 = "0.10"
 hex = "0.4"
 parking_lot = "0.12"
+oracledb = "=26.0.0-beta.6"
+percent-encoding = "2"
+url = "2"
 sys-locale = "0.3"
 
 [profile.release]

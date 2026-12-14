@@ -64,14 +64,16 @@ fn live_kingbase_connect_from_env() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let mut info = ConnectionInfo::default();
-    info.engine = EngineKind::Kingbase;
-    info.host = host;
-    info.port = port;
-    info.user = user;
-    info.password = Some(password);
-    info.database = Some(database);
-    info.search_path = search_path;
+    let info = ConnectionInfo {
+        engine: EngineKind::Kingbase,
+        host,
+        port,
+        user,
+        password: Some(password),
+        database: Some(database),
+        search_path,
+        ..Default::default()
+    };
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async move {

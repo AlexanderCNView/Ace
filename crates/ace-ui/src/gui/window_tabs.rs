@@ -2,12 +2,13 @@
 //! Kept UI-free so tab-index and duplicate-snapshot rules can be unit-tested.
 
 use crate::views::MainViewTab;
-use ace_core::ConnectionInfo;
+use ace_core::{ConnectionInfo, EngineKind};
 
 /// Session bits copied when duplicating a connected connection tab.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DuplicateTabSnapshot {
     pub info: ConnectionInfo,
+    pub oracle_schema: Option<String>,
     pub selected_table: Option<String>,
     pub main_tab: MainViewTab,
     pub query_sql: String,
@@ -15,8 +16,7 @@ pub struct DuplicateTabSnapshot {
 
 /// Build a duplicate snapshot for a connected session.
 ///
-/// The cloned connection uses the session's current database so the new tab
-/// reconnects to the same server and schema with a fresh connection.
+/// Oracle 的服务名和当前模式分别传递，以便新连接恢复当前模式。
 pub fn snapshot_for_duplicate(
     info: &ConnectionInfo,
     current_db: &str,
@@ -25,13 +25,17 @@ pub fn snapshot_for_duplicate(
     query_sql: String,
 ) -> DuplicateTabSnapshot {
     let mut info = info.clone();
-    if current_db.is_empty() {
-        // Keep the original default database if the session has not switched yet.
-    } else {
-        info.database = Some(current_db.to_string());
+    let mut oracle_schema = None;
+    if !current_db.is_empty() {
+        if info.engine == EngineKind::Oracle {
+            oracle_schema = Some(current_db.to_string());
+        } else {
+            info.database = Some(current_db.to_string());
+        }
     }
     DuplicateTabSnapshot {
         info,
+        oracle_schema,
         selected_table,
         main_tab,
         query_sql,
@@ -90,7 +94,7 @@ mod tests {
         snapshot_for_duplicate,
     };
     use crate::views::MainViewTab;
-    use ace_core::ConnectionInfo;
+    use ace_core::{ConnectionInfo, EngineKind};
 
     #[test]
     fn close_last_tab_is_rejected() {
@@ -152,6 +156,27 @@ mod tests {
         assert_eq!(snap.query_sql, "SELECT 1");
         // Source connection details must not be mutated.
         assert_eq!(info.database.as_deref(), Some("mysql"));
+    }
+
+    #[test]
+    fn duplicate_oracle_snapshot_keeps_service_name_and_schema_separate() {
+        let info = ConnectionInfo {
+            engine: EngineKind::Oracle,
+            database: Some("APP_SERVICE".into()),
+            ..Default::default()
+        };
+
+        let snapshot = snapshot_for_duplicate(
+            &info,
+            "REPORTING",
+            Some("ORDERS".into()),
+            MainViewTab::Content,
+            String::new(),
+        );
+
+        assert_eq!(snapshot.info.database.as_deref(), Some("APP_SERVICE"));
+        assert_eq!(snapshot.oracle_schema.as_deref(), Some("REPORTING"));
+        assert_eq!(snapshot.selected_table.as_deref(), Some("ORDERS"));
     }
 
     #[test]

@@ -5,23 +5,25 @@ use crate::gui::ddl_messages::ddl_error_message;
 use crate::gui::root::{new_input, read_input_val, set_input_val, AceApp};
 use crate::gui::runtime::{
     default_export_dir, default_export_path, exec_single_sql, expand_home,
-    export_data_with_progress, export_format_ext, export_format_from_ext, fetch_all_table_rows,
+    export_data_with_progress, export_format_ext, export_format_from_ext, export_table,
     import_sql_file, tokio_rt, with_export_extension,
 };
 use crate::gui::state::{
-    sorted_variables, ConfirmAction, EntireTableExport, ExportPhase, ExportProgress, LoadingScope,
+    sorted_variables, ConfirmAction, EntireTableExport, ExportJob, ExportProgress, LoadingScope,
     ModalState, NoticeTone, ServerToolsTab,
 };
 use crate::i18n::{t, t_str, tf, Msg};
 use crate::views::MainViewTab;
-use ace_core::EngineKind;
+use ace_core::{AceError, EngineKind};
 use ace_driver::result::QueryResult;
+use ace_driver::CancelToken;
 use ace_io::ExportFormat;
 use ace_store::{delete_password, save_favorites};
 use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::*;
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 impl AceApp {
     pub(crate) fn execute_confirm_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -41,6 +43,18 @@ impl AceApp {
         let Some(ModalState::Confirm { action, .. }) = self.modal.take() else {
             return;
         };
+        if !matches!(
+            action,
+            ConfirmAction::CloseWindow | ConfirmAction::QuitApp | ConfirmAction::DeleteFavorite(_)
+        ) && self
+            .active_tab()
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.supports_gui_mutations())
+        {
+            cx.notify();
+            return;
+        }
         match action {
             ConfirmAction::CloseWindow => {
                 self.confirm_close_window(window, cx);
@@ -50,8 +64,8 @@ impl AceApp {
             }
             ConfirmAction::DeleteFavorite(id) => {
                 self.favorites.remove(id);
-                let _ = delete_password(&id.to_string());
-                let _ = delete_password(&format!("{id}:ssh"));
+                let database_removed = delete_password(&id.to_string()).is_ok();
+                let ssh_removed = delete_password(&format!("{id}:ssh")).is_ok();
                 let d = &mut self.active_tab_mut().draft;
                 if d.selected_favorite == Some(id) {
                     d.selected_favorite = None;
@@ -61,6 +75,13 @@ impl AceApp {
                     d.selected_group = None;
                 }
                 let _ = save_favorites(&self.favorites);
+                if !database_removed || !ssh_removed {
+                    self.modal = Some(ModalState::Notice {
+                        tone: NoticeTone::Error,
+                        title: t_str(Msg::FavoritePasswordDeleteFailed).to_owned(),
+                        message: t_str(Msg::FavoritePasswordDeleteDetails).to_owned(),
+                    });
+                }
                 cx.notify();
             }
             ConfirmAction::DropDatabase(db) => {
@@ -273,6 +294,17 @@ impl AceApp {
     }
 
     pub(crate) fn close_modal(&mut self, cx: &mut Context<Self>) {
+        match self.modal.as_ref() {
+            Some(ModalState::Export { job: Some(_), .. }) => {
+                self.cancel_export(cx);
+                return;
+            }
+            Some(ModalState::ImportCsv(dialog)) if dialog.cancel_if_running() => {
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
         match self.modal.take() {
             Some(ModalState::ConfirmQueryUpdate {
                 row, col, original, ..
@@ -346,26 +378,28 @@ impl AceApp {
         let has_preview = result.is_result_set() || !result.rows.is_empty();
         let export_entire_table = !has_preview && entire_table.is_some();
         let default_name = table_name.as_deref().unwrap_or("export");
+        let format = ExportFormat::Sql;
+        let ext = export_format_ext(format);
         let default_path = if let Some(dir) = self.last_export_dir.as_ref().filter(|p| p.is_dir()) {
             dir.join(format!(
-                "{}.sql",
+                "{}.{ext}",
                 crate::gui::runtime::sanitize_export_stem(default_name)
             ))
             .to_string_lossy()
             .into_owned()
         } else {
-            default_export_path(default_name, "sql")
+            default_export_path(default_name, ext)
         };
         self.modal = Some(ModalState::Export {
             source_label,
             table_name,
             result,
             path: new_input(window, cx, default_path.clone(), default_path, false),
-            format: ExportFormat::Sql,
+            format,
             status: None,
             export_entire_table,
             entire_table,
-            running: false,
+            job: None,
             progress: None,
         });
         cx.notify();
@@ -409,7 +443,7 @@ impl AceApp {
             status: None,
             export_entire_table: true,
             entire_table: Some(entire_table),
-            running: false,
+            job: None,
             progress: None,
         });
         cx.notify();
@@ -498,188 +532,145 @@ impl AceApp {
         }
     }
 
+    pub(crate) fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        if let Some(ModalState::Export { job: Some(job), .. }) = self.modal.as_ref() {
+            job.cancel.cancel();
+            cx.notify();
+        }
+    }
+
     pub(crate) fn commit_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (path_str, result, table_name, format, use_entire, entire_table) =
-            match self.modal.as_mut() {
-                Some(ModalState::Export {
-                    path,
-                    result,
-                    table_name,
-                    format,
-                    export_entire_table,
-                    entire_table,
-                    running,
-                    status,
-                    progress,
-                    ..
-                }) => {
-                    if *running {
-                        return;
-                    }
-                    if *export_entire_table && entire_table.is_none() {
-                        *status = Some(t_str(Msg::SelectTableOrRunQueryFirst).to_string());
-                        cx.notify();
-                        return;
-                    }
-                    if !*export_entire_table && !result.is_result_set() && result.rows.is_empty() {
-                        *status = Some(t_str(Msg::NoQueryResultToExport).to_string());
-                        cx.notify();
-                        return;
-                    }
-                    *running = true;
-                    *status = None;
-                    *progress = Some(ExportProgress {
-                        done: 0,
-                        total: if *export_entire_table {
-                            entire_table.as_ref().and_then(|s| s.total_count)
-                        } else {
-                            Some(result.rows.len() as u64)
-                        },
-                        phase: if *export_entire_table {
-                            ExportPhase::Fetching
-                        } else {
-                            ExportPhase::Writing
-                        },
-                    });
-                    (
-                        read_input_val(path, cx),
-                        result.clone(),
-                        table_name.clone(),
-                        *format,
-                        *export_entire_table,
-                        entire_table.clone(),
-                    )
-                }
-                _ => return,
-            };
-        let conn = if use_entire {
-            let Some(conn) = self.active_tab().session.as_ref().map(|s| s.conn.clone()) else {
-                if let Some(ModalState::Export {
-                    running,
-                    status,
-                    progress,
-                    ..
-                }) = self.modal.as_mut()
-                {
-                    *running = false;
-                    *progress = None;
-                    *status = Some(t_str(Msg::SelectTableOrRunQueryFirst).to_string());
-                }
+        let Some(conn) = self.active_tab().session.as_ref().map(|s| s.conn.clone()) else {
+            return;
+        };
+        let Some(ModalState::Export {
+            path,
+            result,
+            table_name,
+            format,
+            export_entire_table,
+            entire_table,
+            job,
+            status,
+            progress,
+            ..
+        }) = self.modal.as_mut()
+        else {
+            return;
+        };
+        if job.is_some() {
+            return;
+        }
+
+        let entire = if *export_entire_table {
+            let Some(spec) = entire_table.clone() else {
+                *status = Some(t_str(Msg::SelectTableOrRunQueryFirst).to_string());
                 cx.notify();
                 return;
             };
-            Some(conn)
+            Some((conn.clone(), spec))
         } else {
+            if !result.is_result_set() && result.rows.is_empty() {
+                *status = Some(t_str(Msg::NoQueryResultToExport).to_string());
+                cx.notify();
+                return;
+            }
             None
         };
-        let path_for_status = path_str.clone();
+
+        let path = read_input_val(path, cx);
+        let format = *format;
+        let rows = entire
+            .is_none()
+            .then(|| (result.clone(), table_name.clone(), conn.dialect()));
+        let initial_progress = ExportProgress {
+            done: 0,
+            total: match &entire {
+                Some((_, spec)) => spec.total_count,
+                None => Some(result.rows.len() as u64),
+            },
+        };
+        let id = Uuid::new_v4();
+        let cancel = CancelToken::new();
+        *job = Some(ExportJob {
+            id,
+            cancel: cancel.clone(),
+        });
+        *status = None;
+        *progress = Some(initial_progress);
+        let path_for_status = path.clone();
         cx.notify();
+
         cx.spawn_in(window, async move |this, cx| {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExportProgress>();
+            let (tx, mut rx) = tokio::sync::watch::channel(initial_progress);
             let work = tokio_rt().spawn(async move {
-                if use_entire {
-                    let spec = entire_table.expect("entire table export requires a table");
-                    let conn = conn.expect("entire table export requires a connection");
-                    let tx_fetch = tx.clone();
-                    let rows = fetch_all_table_rows(
-                        &conn,
-                        &spec.database,
-                        &spec.table,
-                        spec.order_by.as_deref(),
-                        spec.where_clause.as_deref(),
-                        spec.total_count,
-                        move |done, total| {
-                            let _ = tx_fetch.send(ExportProgress {
-                                done,
-                                total,
-                                phase: ExportPhase::Fetching,
-                            });
-                        },
-                    )
-                    .await?;
-                    let total = rows.rows.len() as u64;
-                    let _ = tx.send(ExportProgress {
-                        done: 0,
-                        total: Some(total),
-                        phase: ExportPhase::Writing,
-                    });
+                let on_progress = move |done, total| {
+                    tx.send_replace(ExportProgress { done, total });
+                };
+                if let Some((conn, spec)) = entire {
+                    export_table(&conn, &path, spec, format, cancel, on_progress).await
+                } else if let Some((result, table, dialect)) = rows {
                     export_data_with_progress(
-                        &path_str,
-                        &rows,
-                        Some(&spec.table),
+                        &path,
+                        result,
+                        table,
+                        dialect,
                         format,
-                        move |done, total| {
-                            let _ = tx.send(ExportProgress {
-                                done,
-                                total: Some(total),
-                                phase: ExportPhase::Writing,
-                            });
-                        },
+                        cancel,
+                        on_progress,
                     )
                     .await
                 } else {
-                    let total = result.rows.len() as u64;
-                    let _ = tx.send(ExportProgress {
-                        done: 0,
-                        total: Some(total),
-                        phase: ExportPhase::Writing,
-                    });
-                    export_data_with_progress(
-                        &path_str,
-                        &result,
-                        table_name.as_deref(),
-                        format,
-                        move |done, total| {
-                            let _ = tx.send(ExportProgress {
-                                done,
-                                total: Some(total),
-                                phase: ExportPhase::Writing,
-                            });
-                        },
-                    )
-                    .await
+                    unreachable!("export source was validated")
                 }
             });
 
-            while let Some(progress) = rx.recv().await {
+            while rx.changed().await.is_ok() {
+                let latest = *rx.borrow_and_update();
                 this.update_in(cx, |this, _window, cx| {
                     if let Some(ModalState::Export {
-                        progress: slot,
-                        running,
+                        progress,
+                        job: Some(job),
                         ..
                     }) = this.modal.as_mut()
                     {
-                        if *running {
-                            *slot = Some(progress);
+                        if job.id == id {
+                            *progress = Some(latest);
+                            cx.notify();
                         }
                     }
-                    cx.notify();
                 })
                 .ok();
             }
 
-            let res = work
+            let result = work
                 .await
-                .unwrap_or_else(|e| Err(ace_core::AceError::Io(e.to_string())));
-
+                .unwrap_or_else(|error| Err(AceError::Io(error.to_string())));
             this.update_in(cx, |this, _window, cx| {
-                let status_msg = match res {
-                    Ok(n) => {
-                        this.remember_export_dir(&path_for_status);
-                        tf(Msg::ExportedRowsSuccessfully, &[("count", &n.to_string())])
-                    }
-                    Err(e) => tf(Msg::ExportFailed, &[("error", &e.to_string())]),
-                };
-                if let Some(ModalState::Export {
+                let Some(ModalState::Export {
+                    job,
                     status,
-                    running,
                     progress,
                     ..
                 }) = this.modal.as_mut()
-                {
-                    *running = false;
-                    *progress = None;
-                    *status = Some(status_msg);
+                else {
+                    return;
+                };
+                if !job.as_ref().is_some_and(|job| job.id == id) {
+                    return;
+                }
+                *job = None;
+                *progress = None;
+                *status = Some(match &result {
+                    Ok(count) => tf(
+                        Msg::ExportedRowsSuccessfully,
+                        &[("count", &count.to_string())],
+                    ),
+                    Err(AceError::Cancelled) => t_str(Msg::ExportCancelled).to_owned(),
+                    Err(error) => tf(Msg::ExportFailed, &[("error", &error.to_string())]),
+                });
+                if result.is_ok() {
+                    this.remember_export_dir(&path_for_status);
                 }
                 cx.notify();
             })

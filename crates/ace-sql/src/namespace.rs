@@ -14,7 +14,7 @@ pub fn default_schema(engine: EngineKind) -> &'static str {
     match engine {
         EngineKind::Postgres | EngineKind::Kingbase => "public",
         EngineKind::Sqlite => "main",
-        EngineKind::Mysql | EngineKind::MariaDb => "",
+        EngineKind::Mysql | EngineKind::MariaDb | EngineKind::Oracle => "",
     }
 }
 
@@ -34,7 +34,7 @@ pub fn object_schema<'a>(
             .filter(|s| !s.is_empty())
             .unwrap_or("public"),
         EngineKind::Sqlite => "main",
-        EngineKind::Mysql | EngineKind::MariaDb => current_schema
+        EngineKind::Mysql | EngineKind::MariaDb | EngineKind::Oracle => current_schema
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(database),
@@ -72,6 +72,14 @@ pub fn initial_catalog(
         };
     }
 
+    if engine == EngineKind::Oracle {
+        let schema = first_nonempty(server_current_database).unwrap_or_default();
+        return InitialCatalog {
+            database: schema.clone(),
+            schema,
+        };
+    }
+
     let database = first_nonempty(requested_database)
         .or_else(|| first_nonempty(server_current_database))
         .unwrap_or_else(|| {
@@ -106,6 +114,23 @@ pub fn database_switch_reconnects(engine: EngineKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oracle_service_is_separate_from_schema() {
+        assert_eq!(
+            initial_catalog(
+                EngineKind::Oracle,
+                Some("XEPDB1"),
+                Some("HR"),
+                &["SYS".into()]
+            ),
+            InitialCatalog {
+                database: "HR".into(),
+                schema: "HR".into()
+            }
+        );
+        assert!(!database_switch_reconnects(EngineKind::Oracle));
+    }
 
     #[test]
     fn default_schema_is_public_for_postgres() {
