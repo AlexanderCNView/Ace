@@ -206,6 +206,59 @@ impl StatementLexer {
     }
 }
 
+/// Length of leading whitespace and comments (--, #, /* */) in s.
+fn leading_trivia_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if s[i..].starts_with("--") || s[i..].starts_with('#') {
+            match s[i..].find('\n') {
+                Some(nl) => i += nl + 1,
+                None => return s.len(),
+            }
+        } else if s[i..].starts_with("/*") {
+            match s[i + 2..].find("*/") {
+                Some(end) => i += 2 + end + 2,
+                None => return s.len(),
+            }
+        } else {
+            return i;
+        }
+    }
+}
+
+/// Build the SQL to execute when the user asks to EXPLAIN the statement SQL.
+///
+/// Returns "EXPLAIN <sql>" unless the statement already starts with EXPLAIN
+/// (case-insensitive, after any leading comments), in which case it is returned
+/// unchanged. Returns None when there is no executable statement (empty or
+/// comments only). This only prepares the text to run; it does not touch any
+/// editor content.
+pub fn explain_execution_sql(sql: &str) -> Option<String> {
+    let stmt = sql.trim().trim_end_matches(';').trim_end();
+    let lead = leading_trivia_len(stmt);
+    let body = &stmt[lead..];
+    if body.is_empty() {
+        return None;
+    }
+    let already = body
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("EXPLAIN"))
+        && body[7..]
+            .chars()
+            .next()
+            .map(|c| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(true);
+    if already {
+        Some(stmt.to_string())
+    } else {
+        Some(format!("EXPLAIN {stmt}"))
+    }
+}
+
 impl Default for StatementLexer {
     fn default() -> Self {
         Self::new()
@@ -255,5 +308,68 @@ mod tests {
         assert_eq!(statement_at_cursor(sql, 46).as_deref(), Some("SELECT 3"));
         // End of query 3 (no semicolon)
         assert_eq!(statement_at_cursor(sql, sql.len()).as_deref(), Some("SELECT 3"));
+    }
+    #[test]
+    fn explain_execution_prefixes_explain() {
+        assert_eq!(
+            explain_execution_sql("SELECT * from tbl_media_device where classroom_id = 326;").as_deref(),
+            Some("EXPLAIN SELECT * from tbl_media_device where classroom_id = 326")
+        );
+        assert_eq!(explain_execution_sql("  SELECT 1  ").as_deref(), Some("EXPLAIN SELECT 1"));
+    }
+
+    #[test]
+    fn explain_execution_does_not_duplicate_explain() {
+        assert_eq!(
+            explain_execution_sql("EXPLAIN SELECT * from tbl_classroom where name = 'x';").as_deref(),
+            Some("EXPLAIN SELECT * from tbl_classroom where name = 'x'")
+        );
+        assert_eq!(explain_execution_sql("explain select 2").as_deref(), Some("explain select 2"));
+        assert_eq!(
+            explain_execution_sql("-- c\nEXPLAIN SELECT 1;").as_deref(),
+            Some("-- c\nEXPLAIN SELECT 1")
+        );
+        // Not the EXPLAIN keyword.
+        assert_eq!(explain_execution_sql("EXPLAINX 1").as_deref(), Some("EXPLAIN EXPLAINX 1"));
+    }
+
+    #[test]
+    fn explain_execution_keeps_leading_comments_and_multiline() {
+        assert_eq!(
+            explain_execution_sql("-- note\nSELECT 2;").as_deref(),
+            Some("EXPLAIN -- note\nSELECT 2")
+        );
+        let sql = "SELECT t.id,\n  t.source\nFROM tbl_timetable t\nWHERE t.status=3";
+        assert_eq!(explain_execution_sql(sql).as_deref(), Some(&*format!("EXPLAIN {sql}")));
+    }
+
+    #[test]
+    fn explain_execution_none_for_empty_or_comment_only() {
+        assert_eq!(explain_execution_sql(""), None);
+        assert_eq!(explain_execution_sql("  ; "), None);
+        assert_eq!(explain_execution_sql("-- only comment"), None);
+    }
+
+    #[test]
+    fn explain_execution_handles_utf8() {
+        assert_eq!(
+            explain_execution_sql("SELECT '中文' FROM t;").as_deref(),
+            Some("EXPLAIN SELECT '中文' FROM t")
+        );
+        assert_eq!(explain_execution_sql("地暖").as_deref(), Some("EXPLAIN 地暖"));
+    }
+
+    #[test]
+    fn explain_execution_uses_statement_at_cursor() {
+        let sql = "EXPLAIN SELECT * from tbl_classroom;\n\nSELECT * from tbl_media_device;\n\nSELECT t.id\nFROM tbl_timetable t";
+        let third = statement_at_cursor(sql, sql.find("FROM tbl_timetable").unwrap()).unwrap();
+        assert_eq!(
+            explain_execution_sql(&third).as_deref(),
+            Some("EXPLAIN SELECT t.id\nFROM tbl_timetable t")
+        );
+        let second = statement_at_cursor(sql, sql.find("tbl_media_device").unwrap()).unwrap();
+        assert_eq!(explain_execution_sql(&second).as_deref(), Some("EXPLAIN SELECT * from tbl_media_device"));
+        let first = statement_at_cursor(sql, 3).unwrap();
+        assert_eq!(explain_execution_sql(&first).as_deref(), Some("EXPLAIN SELECT * from tbl_classroom"));
     }
 }

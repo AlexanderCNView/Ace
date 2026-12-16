@@ -15,7 +15,8 @@ use uuid::Uuid;
 
 use crate::decode::{cell_text, process_info_from_row, read_cell, row_values};
 use crate::queries::{
-    LIST_OBJECTS_SQL, PROCESS_LIST_SQL, TABLE_COLUMNS_SQL, TABLE_KEY_CONSTRAINTS_SQL,
+    LIST_OBJECTS_SQL, LIST_ROUTINES_SQL, LIST_SCHEMAS_SQL, PROCESS_LIST_SQL, SEARCH_OBJECTS_SQL,
+    SEARCH_ROUTINES_SQL, TABLE_COLUMNS_SQL, TABLE_KEY_CONSTRAINTS_SQL,
 };
 
 fn map_pg_error(context: &'static str, e: tokio_postgres::Error) -> AceError {
@@ -303,24 +304,36 @@ impl Connection for PostgresConnection {
         Ok(Some(row.get(0)))
     }
 
+    async fn list_schemas(&self) -> AceResult<Vec<String>> {
+        let client = self.client.lock().await;
+        let rows = client
+            .query(LIST_SCHEMAS_SQL, &[])
+            .await
+            .map_err(|e| map_pg_error("list schemas", e))?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
     async fn list_objects(&self, schema: &str) -> AceResult<Vec<DatabaseObject>> {
         let client = self.client.lock().await;
         let rows = client
             .query(LIST_OBJECTS_SQL, &[&schema])
             .await
             .map_err(|e| map_pg_error("list objects", e))?;
-        Ok(rows
+        let mut objects: Vec<DatabaseObject> = rows
             .iter()
             .map(|r| {
                 let name: String = r.get(0);
                 let t: String = r.get(1);
+                let kind = match t.as_str() {
+                    "VIEW" => ObjectKind::View,
+                    "MATERIALIZED VIEW" => ObjectKind::MaterializedView,
+                    "FUNCTION" => ObjectKind::Function,
+                    "PROCEDURE" => ObjectKind::Procedure,
+                    _ => ObjectKind::Table,
+                };
                 DatabaseObject {
                     name,
-                    kind: if t.contains("VIEW") {
-                        ObjectKind::View
-                    } else {
-                        ObjectKind::Table
-                    },
+                    kind,
                     engine: None,
                     rows_estimate: None,
                     data_length: None,
@@ -328,7 +341,115 @@ impl Connection for PostgresConnection {
                     pinned: false,
                 }
             })
-            .collect())
+            .collect();
+
+        // Routines are optional: older catalogs without prokind should not
+        // empty the table/view list.
+        match client.query(LIST_ROUTINES_SQL, &[&schema]).await {
+            Ok(routine_rows) => {
+                let mut seen: std::collections::HashSet<(String, ObjectKind)> = objects
+                    .iter()
+                    .map(|o| (o.name.clone(), o.kind))
+                    .collect();
+                for r in routine_rows.iter() {
+                    let name: String = r.get(0);
+                    let t: String = r.get(1);
+                    let kind = if t == "PROCEDURE" {
+                        ObjectKind::Procedure
+                    } else {
+                        ObjectKind::Function
+                    };
+                    if seen.insert((name.clone(), kind)) {
+                        objects.push(DatabaseObject {
+                            name,
+                            kind,
+                            engine: None,
+                            rows_estimate: None,
+                            data_length: None,
+                            comment: None,
+                            pinned: false,
+                        });
+                    }
+                }
+                objects.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, schema, "list routines skipped");
+            }
+        }
+
+        Ok(objects)
+    }
+
+    async fn search_objects(&self, query: &str) -> AceResult<Vec<(String, DatabaseObject)>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let escaped = trimmed
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let client = self.client.lock().await;
+        let rows = client
+            .query(SEARCH_OBJECTS_SQL, &[&pattern])
+            .await
+            .map_err(|e| map_pg_error("search objects", e))?;
+        let mut results: Vec<(String, DatabaseObject)> = Vec::with_capacity(rows.len());
+        let mut seen: std::collections::HashSet<(String, String, ObjectKind)> =
+            std::collections::HashSet::with_capacity(rows.len());
+        for r in &rows {
+            let schema: String = r.get(0);
+            let name: String = r.get(1);
+            let t: String = r.get(2);
+            let kind = match t.as_str() {
+                "VIEW" => ObjectKind::View,
+                "MATERIALIZED VIEW" => ObjectKind::MaterializedView,
+                _ => ObjectKind::Table,
+            };
+            if seen.insert((schema.clone(), name.clone(), kind)) {
+                results.push((
+                    schema,
+                    DatabaseObject {
+                        name,
+                        kind,
+                        engine: None,
+                        rows_estimate: None,
+                        data_length: None,
+                        comment: None,
+                        pinned: false,
+                    },
+                ));
+            }
+        }
+        if let Ok(routine_rows) = client.query(SEARCH_ROUTINES_SQL, &[&pattern]).await {
+            for r in &routine_rows {
+                let schema: String = r.get(0);
+                let name: String = r.get(1);
+                let t: String = r.get(2);
+                let kind = if t == "PROCEDURE" {
+                    ObjectKind::Procedure
+                } else {
+                    ObjectKind::Function
+                };
+                if seen.insert((schema.clone(), name.clone(), kind)) {
+                    results.push((
+                        schema,
+                        DatabaseObject {
+                            name,
+                            kind,
+                            engine: None,
+                            rows_estimate: None,
+                            data_length: None,
+                            comment: None,
+                            pinned: false,
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(results)
     }
 
     async fn table_meta(&self, schema: &str, table: &str) -> AceResult<TableMeta> {

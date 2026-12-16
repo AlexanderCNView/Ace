@@ -250,7 +250,13 @@ impl AceApp {
                                 session.selected_table.as_deref() == Some(&table)
                             })
                         {
-                            view.select_table_in(tab, table, window, cx);
+                            view.select_table_kind_in(
+                                tab,
+                                table,
+                                Some(ace_driver::meta::ObjectKind::Table),
+                                window,
+                                cx,
+                            );
                         }
                     }
                     Err(AceError::Cancelled) => {

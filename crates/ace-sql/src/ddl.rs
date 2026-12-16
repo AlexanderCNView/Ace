@@ -884,6 +884,38 @@ pub fn rename_table_sql(engine: EngineKind, schema: &str, from: &str, to: &str) 
     }
 }
 
+pub fn rename_view_sql(engine: EngineKind, schema: &str, from: &str, to: &str) -> Option<String> {
+    match engine {
+        EngineKind::Mysql | EngineKind::MariaDb => Some(format!(
+            "RENAME TABLE {} TO {}",
+            qualify(engine, schema, from),
+            qualify(engine, schema, to)
+        )),
+        EngineKind::Postgres | EngineKind::Kingbase => Some(format!(
+            "ALTER VIEW {} RENAME TO {}",
+            qualify(engine, schema, from),
+            quote_ident(engine, to)
+        )),
+        EngineKind::Sqlite | EngineKind::Oracle => None,
+    }
+}
+
+pub fn rename_materialized_view_sql(
+    engine: EngineKind,
+    schema: &str,
+    from: &str,
+    to: &str,
+) -> Option<String> {
+    match engine {
+        EngineKind::Postgres | EngineKind::Kingbase => Some(format!(
+            "ALTER MATERIALIZED VIEW {} RENAME TO {}",
+            qualify(engine, schema, from),
+            quote_ident(engine, to)
+        )),
+        _ => None,
+    }
+}
+
 pub fn create_database_sql(
     engine: EngineKind,
     name: &str,
@@ -2168,6 +2200,49 @@ mod tests {
             [
                 "CREATE TABLE \"pub\"\"lic\".\"copy\" (LIKE \"pub\"\"lic\".\"it\"\"ems\" INCLUDING ALL)"
             ]
+        );
+    }
+
+    #[test]
+    fn rename_view_and_materialized_view_sql_respects_engine_dialects() {
+        assert_eq!(
+            rename_view_sql(EngineKind::Mysql, "shop", "v_old", "v_new").as_deref(),
+            Some("RENAME TABLE `shop`.`v_old` TO `shop`.`v_new`")
+        );
+        assert_eq!(
+            rename_view_sql(EngineKind::MariaDb, "shop", "v_old", "v_new").as_deref(),
+            Some("RENAME TABLE `shop`.`v_old` TO `shop`.`v_new`")
+        );
+        assert_eq!(
+            rename_view_sql(EngineKind::Postgres, "public", "v_old", "v_new").as_deref(),
+            Some("ALTER VIEW \"public\".\"v_old\" RENAME TO \"v_new\"")
+        );
+        assert_eq!(
+            rename_view_sql(EngineKind::Kingbase, "app", "v_old", "v_new").as_deref(),
+            Some("ALTER VIEW \"app\".\"v_old\" RENAME TO \"v_new\"")
+        );
+        assert_eq!(
+            rename_view_sql(EngineKind::Sqlite, "main", "v_old", "v_new"),
+            None
+        );
+
+        assert_eq!(
+            rename_materialized_view_sql(EngineKind::Postgres, "public", "mv_old", "mv_new")
+                .as_deref(),
+            Some("ALTER MATERIALIZED VIEW \"public\".\"mv_old\" RENAME TO \"mv_new\"")
+        );
+        assert_eq!(
+            rename_materialized_view_sql(EngineKind::Kingbase, "app", "mv_old", "mv_new")
+                .as_deref(),
+            Some("ALTER MATERIALIZED VIEW \"app\".\"mv_old\" RENAME TO \"mv_new\"")
+        );
+        assert_eq!(
+            rename_materialized_view_sql(EngineKind::Mysql, "shop", "mv_old", "mv_new"),
+            None
+        );
+        assert_eq!(
+            rename_materialized_view_sql(EngineKind::Sqlite, "main", "mv_old", "mv_new"),
+            None
         );
     }
 }

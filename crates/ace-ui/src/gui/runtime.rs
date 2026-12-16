@@ -4,7 +4,7 @@
 use crate::gui::console::ConsoleLog;
 use crate::gui::data_grid::GridCell;
 use crate::gui::sql_complete::ColumnHint;
-use crate::gui::state::EntireTableExport;
+use crate::gui::state::{EntireTableExport, QueryResultOrigin};
 use crate::i18n::{t_str, tf, Msg};
 use ace_core::{
     parse_connection_string, AceError, AceResult, ConnectionInfo, ConnectionMethod, EngineKind,
@@ -13,8 +13,8 @@ use ace_core::{
 use ace_driver::connection::BatchWriter;
 use ace_driver::dialect::Dialect;
 use ace_driver::meta::{
-    ColumnMeta, DatabaseObject, ForeignKeyMeta, IndexMeta, ProcessInfo, ServerInfo, TableMeta,
-    TriggerMeta, UserPrivilege,
+    ColumnMeta, DatabaseObject, ForeignKeyMeta, IndexMeta, ObjectKind, ProcessInfo, ServerInfo,
+    TableMeta, TriggerMeta, UserPrivilege,
 };
 use ace_driver::query::{CancelToken, QueryOptions};
 use ace_driver::result::{QueryResult, StreamingQueryResult};
@@ -23,7 +23,7 @@ use ace_io::{AtomicExport, ExportFormat};
 use ace_net::SshTunnel;
 use ace_sql::{apply_catalog_result, catalog_queries, initial_catalog, DdlCatalog};
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -148,6 +148,10 @@ impl Connection for LoggedConnection {
         self.inner.current_database().await
     }
 
+    async fn list_schemas(&self) -> AceResult<Vec<String>> {
+        self.inner.list_schemas().await
+    }
+
     async fn list_objects(&self, database: &str) -> AceResult<Vec<DatabaseObject>> {
         let sql = self.inner.dialect().show_tables_sql(database);
         let started = Instant::now();
@@ -159,6 +163,10 @@ impl Connection for LoggedConnection {
             res.as_ref().err().map(|e| e.to_string()),
         );
         res
+    }
+
+    async fn search_objects(&self, query: &str) -> AceResult<Vec<(String, DatabaseObject)>> {
+        self.inner.search_objects(query).await
     }
 
     async fn table_meta(&self, database: &str, table: &str) -> AceResult<TableMeta> {
@@ -330,9 +338,166 @@ pub struct ConnectedBundle {
     pub databases: Vec<String>,
     pub current_db: String,
     pub current_schema: String,
+    pub query_schema: String,
+    pub schemas: Vec<String>,
+    pub schema_objects: HashMap<String, Vec<DatabaseObject>>,
+    pub expanded_schemas: HashSet<String>,
     pub objects: Vec<DatabaseObject>,
     pub ddl_catalog: DdlCatalog,
     pub status: String,
+}
+
+/// Filter out functions/procedures when fetching table/view column metadata for autocomplete.
+pub fn relation_table_names(objects: &[DatabaseObject]) -> Vec<String> {
+    objects
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.kind,
+                ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView
+            )
+        })
+        .map(|o| o.name.clone())
+        .collect()
+}
+
+fn pg_sql_string_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn pg_quoted_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+/// Resolve the real table schema and relation kind for a custom query result using the
+/// same underlying connection that executed the query.
+///
+/// For PostgreSQL / KingbaseES, clicking a sidebar object changes `session.current_schema`
+/// without changing the connection's `search_path`. For unqualified table references
+/// (`SELECT * FROM users`), this queries `pg_catalog.to_regclass` on `raw_conn` so we get
+/// the exact schema that PostgreSQL resolved at execution time; if it cannot be determined,
+/// `resolved_schema` is `None` and result-grid editing/deleting is disabled.
+pub async fn resolve_query_result_origin(
+    raw_conn: &Arc<dyn Connection>,
+    engine: EngineKind,
+    query_schema: &str,
+    source_sql: String,
+    result: &QueryResult,
+) -> QueryResultOrigin {
+    let mut explicit_db = result
+        .columns
+        .iter()
+        .find_map(|c| c.database.as_deref().filter(|s| !s.is_empty()))
+        .map(|s| s.to_string());
+
+    let parsed = ace_sql::updatable_select_table(&source_sql).ok();
+    if explicit_db.is_none() {
+        explicit_db = parsed
+            .as_ref()
+            .and_then(|t| t.database.as_deref().filter(|s| !s.is_empty()))
+            .map(|s| s.to_string());
+    }
+
+    if !engine.is_postgres_family() {
+        let resolved_schema = explicit_db.or_else(|| {
+            if query_schema.is_empty() {
+                None
+            } else {
+                Some(query_schema.to_string())
+            }
+        });
+        return QueryResultOrigin {
+            source_sql,
+            resolved_schema,
+            resolved_is_view: None,
+        };
+    }
+
+    let table_name = result
+        .columns
+        .iter()
+        .find_map(|c| c.table.as_deref().filter(|s| !s.is_empty()))
+        .map(|s| s.to_string())
+        .or_else(|| parsed.as_ref().map(|t| t.table.clone()));
+
+    let Some(table) = table_name else {
+        return QueryResultOrigin {
+            source_sql,
+            resolved_schema: explicit_db,
+            resolved_is_view: None,
+        };
+    };
+
+    if let Some(schema) = explicit_db {
+        // Explicit `schema.table`: verify relation kind if possible so views are rejected reliably.
+        let sql = format!(
+            "SELECT c.relkind::text \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = {} AND c.relname IN ({}, {}) \
+             LIMIT 1",
+            pg_sql_string_literal(&schema),
+            pg_sql_string_literal(&table),
+            pg_sql_string_literal(&table.to_lowercase()),
+        );
+        let resolved_is_view = raw_conn
+            .execute(&sql, QueryOptions::default(), CancelToken::new())
+            .await
+            .ok()
+            .and_then(|r| r.rows.first().and_then(|row| row.first()).cloned())
+            .and_then(|v| match v {
+                ace_core::Value::String(s) => Some(matches!(s.as_str(), "v" | "m")),
+                _ => None,
+            });
+        return QueryResultOrigin {
+            source_sql,
+            resolved_schema: Some(schema),
+            resolved_is_view,
+        };
+    }
+
+    // Unqualified table on Postgres/Kingbase: resolve via the connection's live search_path.
+    let exact = pg_sql_string_literal(&pg_quoted_ident(&table));
+    let folded = pg_sql_string_literal(&pg_quoted_ident(&table.to_lowercase()));
+    let sql = format!(
+        "SELECT n.nspname::text, c.relkind::text \
+         FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.oid = COALESCE(pg_catalog.to_regclass({exact}), pg_catalog.to_regclass({folded})) \
+         LIMIT 1"
+    );
+    match raw_conn
+        .execute(&sql, QueryOptions::default(), CancelToken::new())
+        .await
+    {
+        Ok(res) => {
+            if let Some(row) = res.rows.first() {
+                let schema = match row.first() {
+                    Some(ace_core::Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                };
+                let is_view = match row.get(1) {
+                    Some(ace_core::Value::String(k)) => Some(matches!(k.as_str(), "v" | "m")),
+                    _ => None,
+                };
+                return QueryResultOrigin {
+                    source_sql,
+                    resolved_schema: schema,
+                    resolved_is_view: is_view,
+                };
+            }
+            QueryResultOrigin {
+                source_sql,
+                resolved_schema: None,
+                resolved_is_view: None,
+            }
+        }
+        Err(_) => QueryResultOrigin {
+            source_sql,
+            resolved_schema: None,
+            resolved_is_view: None,
+        },
+    }
 }
 
 pub async fn load_ddl_catalog(conn: &Arc<dyn Connection>, engine: EngineKind) -> DdlCatalog {
@@ -428,19 +593,61 @@ pub async fn connect_session(
         logged.set_current_db_label(&current_db);
     }
 
+    let query_schema = if info.engine.is_postgres_family() {
+        raw_conn
+            .execute(
+                "SELECT current_schema()::text",
+                QueryOptions::default(),
+                CancelToken::new(),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.rows.first().and_then(|row| row.first()).cloned())
+            .and_then(|v| match v {
+                ace_core::Value::String(s) if !s.is_empty() => Some(s),
+                _ => None,
+            })
+            .unwrap_or_else(|| current_schema.clone())
+    } else {
+        current_schema.clone()
+    };
+
     let mut objects_error: Option<String> = None;
+    let schemas = if info.engine.is_postgres_family() {
+        match conn.list_schemas().await {
+            Ok(list) => list,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to list schemas after connect");
+                objects_error = Some(e.user_message().to_string());
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut schema_objects: HashMap<String, Vec<DatabaseObject>> = HashMap::new();
+    let mut expanded_schemas: HashSet<String> = HashSet::new();
     let objects = if current_schema.is_empty() {
         Vec::new()
     } else {
         match conn.list_objects(&current_schema).await {
-            Ok(objects) => objects,
+            Ok(objects) => {
+                if info.engine.is_postgres_family() {
+                    schema_objects.insert(current_schema.clone(), objects.clone());
+                    expanded_schemas.insert(current_schema.clone());
+                }
+                objects
+            }
             Err(e) => {
                 tracing::warn!(
                     schema = %current_schema,
                     error = %e,
                     "failed to list objects after connect"
                 );
-                objects_error = Some(e.user_message().to_string());
+                if objects_error.is_none() {
+                    objects_error = Some(e.user_message().to_string());
+                }
                 Vec::new()
             }
         }
@@ -464,6 +671,10 @@ pub async fn connect_session(
         databases,
         current_db,
         current_schema,
+        query_schema,
+        schemas,
+        schema_objects,
+        expanded_schemas,
         objects,
         ddl_catalog,
         status,
@@ -1384,5 +1595,29 @@ mod export_path_tests {
         assert_eq!(sanitize_export_stem("orders"), "orders");
         assert_eq!(sanitize_export_stem(r"db/table:name"), "db_table_name");
         assert_eq!(sanitize_export_stem("..."), "export");
+    }
+
+    #[test]
+    fn relation_table_names_skips_functions_and_procedures() {
+        let obj = |name: &str, kind: ObjectKind| DatabaseObject {
+            name: name.into(),
+            kind,
+            engine: None,
+            rows_estimate: None,
+            data_length: None,
+            comment: None,
+            pinned: false,
+        };
+        let list = vec![
+            obj("users", ObjectKind::Table),
+            obj("v_users", ObjectKind::View),
+            obj("mv_stats", ObjectKind::MaterializedView),
+            obj("calc_total", ObjectKind::Function),
+            obj("sync_proc", ObjectKind::Procedure),
+        ];
+        assert_eq!(
+            relation_table_names(&list),
+            vec!["users", "v_users", "mv_stats"]
+        );
     }
 }

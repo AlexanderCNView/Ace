@@ -8,6 +8,7 @@ pub struct SidebarSections<'a> {
     pub pinned: Vec<&'a DatabaseObject>,
     pub tables: Vec<&'a DatabaseObject>,
     pub views: Vec<&'a DatabaseObject>,
+    pub materialized_views: Vec<&'a DatabaseObject>,
     pub routines: Vec<&'a DatabaseObject>,
 }
 
@@ -36,6 +37,7 @@ pub fn partition_sidebar_objects<'a>(
         }
         match obj.kind {
             ObjectKind::View => sections.views.push(obj),
+            ObjectKind::MaterializedView => sections.materialized_views.push(obj),
             ObjectKind::Procedure | ObjectKind::Function => sections.routines.push(obj),
             _ => sections.tables.push(obj),
         }

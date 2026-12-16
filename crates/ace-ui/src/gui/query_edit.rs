@@ -2,10 +2,12 @@
 
 use crate::gui::data_grid::GridCell;
 use crate::gui::root::{new_input, read_input_val, set_input_val, AceApp};
-use crate::gui::runtime::{exec_single_sql, query_result_to_cells, run_sql_multi, tokio_rt};
+use crate::gui::runtime::{
+    exec_single_sql, query_result_to_cells, resolve_query_result_origin, run_sql_multi, tokio_rt,
+};
 use crate::gui::state::{
     LoadingScope, ModalState, NoticeTone, PendingQueryDelete, PendingQueryUpdate, QueryCellEdit,
-    RowDeleteTarget, WorkspaceSession,
+    QueryResultOrigin, RowDeleteTarget, WorkspaceSession,
 };
 use crate::i18n::{t, t_str, tf, Msg};
 use crate::views::MainViewTab;
@@ -66,7 +68,25 @@ impl AceApp {
         if sql_to_run.trim().is_empty() {
             return;
         }
+        self.execute_query_sql(tab_id, sql_to_run, explain, window, cx);
+    }
+
+    /// Execute the given SQL in query tab and show its results.
+    fn execute_query_sql(
+        &mut self,
+        tab_id: Uuid,
+        sql_to_run: String,
+        explain: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = self.session_by_tab_mut(tab_id) else {
+            return;
+        };
         let conn = s.conn.clone();
+        let raw_conn = s.raw_conn.clone();
+        let engine = s.info.engine;
+        let query_schema = s.query_schema.clone();
         let session_id = s.info.id.to_string();
         let sql_history = sql_to_run.clone();
         let cancel = CancelToken::new();
@@ -84,11 +104,43 @@ impl AceApp {
         cx.spawn_in(window, async move |this, cx| {
             let res = tokio_rt()
                 .spawn(async move {
-                    if explain {
-                        crate::gui::runtime::run_explain(&conn, &sql_to_run, cancel).await
+                    let out = if explain {
+                        crate::gui::runtime::run_explain(&conn, &sql_to_run, cancel).await?
                     } else {
-                        run_sql_multi(&conn, &sql_to_run, cancel).await
+                        run_sql_multi(&conn, &sql_to_run, cancel).await?
+                    };
+                    let mut non_empty_sets = Vec::new();
+                    let mut source_sqls = Vec::new();
+                    let mut origins = Vec::new();
+                    for (i, result) in out.results.into_iter().enumerate() {
+                        if result.columns.is_empty() {
+                            continue;
+                        }
+                        let sql = out
+                            .statements
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| sql_to_run.clone());
+                        let origin = resolve_query_result_origin(
+                            &raw_conn,
+                            engine,
+                            &query_schema,
+                            sql.clone(),
+                            &result,
+                        )
+                        .await;
+                        source_sqls.push(sql);
+                        origins.push(origin);
+                        non_empty_sets.push(result);
                     }
+                    Ok::<_, AceError>((
+                        out.total_duration_ms,
+                        out.total_affected,
+                        out.statement_count,
+                        non_empty_sets,
+                        source_sqls,
+                        origins,
+                    ))
                 })
                 .await
                 .unwrap_or_else(|e| Err(ace_core::AceError::Query(e.to_string())));
@@ -99,27 +151,11 @@ impl AceApp {
                     s.loading.end(LoadingScope::Query);
                     s.active_cancel = None;
                     match res {
-                        Ok(out) => {
-                            let ms = out.total_duration_ms;
-                            let affected = out.total_affected;
-                            let count = out.statement_count;
-                            let mut non_empty_sets = Vec::new();
-                            let mut source_sqls = Vec::new();
-                            for (i, result) in out.results.into_iter().enumerate() {
-                                if result.columns.is_empty() {
-                                    continue;
-                                }
-                                let sql = out
-                                    .statements
-                                    .get(i)
-                                    .cloned()
-                                    .unwrap_or_else(|| sql_history.clone());
-                                source_sqls.push(sql);
-                                non_empty_sets.push(result);
-                            }
+                        Ok((ms, affected, count, non_empty_sets, source_sqls, origins)) => {
                             s.query_error = None;
                             s.active_result_idx = 0;
                             s.query_source_sqls = source_sqls;
+                            s.query_result_origins = origins;
                             s.query_edit = None;
                             s.query_edit_meta = None;
                             s.query_edit_ignore_blur = true;
@@ -186,6 +222,7 @@ impl AceApp {
                             s.query_message = t_str(Msg::QueryFailed).to_string();
                             s.query_results.clear();
                             s.query_source_sqls.clear();
+                            s.query_result_origins.clear();
                             s.query_edit = None;
                             s.query_edit_meta = None;
                             if let Ok(store) = HistoryStore::open() {
@@ -222,10 +259,34 @@ impl AceApp {
 
     pub(crate) fn current_query_source_sql(session: &WorkspaceSession) -> Option<String> {
         session
-            .query_source_sqls
+            .query_result_origins
             .get(session.active_result_idx)
-            .cloned()
+            .map(|o| o.source_sql.clone())
+            .or_else(|| {
+                session
+                    .query_source_sqls
+                    .get(session.active_result_idx)
+                    .cloned()
+            })
             .filter(|s| !s.trim().is_empty())
+    }
+
+    pub(crate) fn current_query_origin(session: &WorkspaceSession) -> Option<&QueryResultOrigin> {
+        session.query_result_origins.get(session.active_result_idx)
+    }
+
+    /// Resolve the real schema/database that served the active query result.
+    /// Never falls back to `session.current_schema` (the sidebar selection) on PostgreSQL/Kingbase.
+    pub(crate) fn resolved_query_result_schema(
+        session: &WorkspaceSession,
+        explicit_from_sql: Option<&str>,
+    ) -> Option<String> {
+        resolve_query_schema_for_edit(
+            session.uses_schema_browser(),
+            &session.query_schema,
+            Self::current_query_origin(session),
+            explicit_from_sql,
+        )
     }
 
     pub(crate) fn query_edit_table_meta<'a>(
@@ -234,15 +295,15 @@ impl AceApp {
         table: &str,
     ) -> Option<&'a TableMeta> {
         if let Some(meta) = session.query_edit_meta.as_ref() {
-            if meta.name == table
-                && (meta.database == database || database.is_empty() || meta.database.is_empty())
-            {
+            if table_meta_matches(meta, database, table) {
                 return Some(meta);
             }
         }
-        if session.selected_table.as_deref() == Some(table) {
+        if session.selected_table.as_deref() == Some(table)
+            && session.object_schema() == database
+        {
             if let Some(meta) = session.table_meta.as_ref() {
-                if meta.name == table {
+                if table_meta_matches(meta, database, table) {
                     return Some(meta);
                 }
             }
@@ -250,11 +311,10 @@ impl AceApp {
         None
     }
 
-    pub(crate) fn object_is_view(session: &WorkspaceSession, table: &str) -> bool {
-        session
-            .objects
-            .iter()
-            .any(|o| o.name == table && o.kind == ObjectKind::View)
+    pub(crate) fn object_is_view(session: &WorkspaceSession, schema: &str, table: &str) -> bool {
+        session.objects_in_schema(schema).iter().any(|o| {
+            o.name == table && matches!(o.kind, ObjectKind::View | ObjectKind::MaterializedView)
+        })
     }
 
     pub(crate) fn focus_input(
@@ -465,15 +525,40 @@ impl AceApp {
         };
         let source_sql = Self::current_query_source_sql(s);
         let dialect = s.conn.dialect();
-        let current_db = s.object_schema().to_string();
-        let table_guess = source_sql
+        let parsed_ref = source_sql
             .as_deref()
-            .and_then(|sql| ace_sql::updatable_select_table(sql).ok())
-            .map(|t| (t.database.unwrap_or_else(|| current_db.clone()), t.table));
-        let object_is_view = table_guess
-            .as_ref()
-            .map(|(_, table)| Self::object_is_view(s, table))
-            .unwrap_or(false);
+            .and_then(|sql| ace_sql::updatable_select_table(sql).ok());
+        let resolved_schema = Self::resolved_query_result_schema(
+            s,
+            parsed_ref.as_ref().and_then(|t| t.database.as_deref()),
+        );
+        if s.uses_schema_browser() && resolved_schema.is_none() {
+            if let Some(tbl) = parsed_ref.as_ref().map(|t| t.table.as_str()) {
+                self.exit_query_cell_edit(cx);
+                self.show_query_edit_notice(
+                    t_str(Msg::CannotUpdateCell),
+                    tf(Msg::QuerySourceSchemaUnknown, &[("table", tbl)]),
+                    cx,
+                );
+                return;
+            }
+        }
+        let current_db = resolved_schema.unwrap_or_default();
+        let table_guess = parsed_ref.map(|t| {
+            (
+                t.database
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or_else(|| current_db.clone()),
+                t.table,
+            )
+        });
+        let origin_is_view = Self::current_query_origin(s).and_then(|o| o.resolved_is_view);
+        let object_is_view = origin_is_view.unwrap_or_else(|| {
+            table_guess
+                .as_ref()
+                .map(|(db, table)| Self::object_is_view(s, db, table))
+                .unwrap_or(false)
+        });
         let meta = table_guess
             .as_ref()
             .and_then(|(db, table)| Self::query_edit_table_meta(s, db, table).cloned());
@@ -510,6 +595,15 @@ impl AceApp {
                 } else {
                     database
                 };
+                if db.is_empty() && s.uses_schema_browser() {
+                    self.exit_query_cell_edit(cx);
+                    self.show_query_edit_notice(
+                        t_str(Msg::CannotUpdateCell),
+                        tf(Msg::QuerySourceSchemaUnknown, &[("table", &table)]),
+                        cx,
+                    );
+                    return;
+                }
                 self.fetch_meta_then_prepare(tab_id, db, table, pending, window, cx);
             }
             Err(err) => {
@@ -594,11 +688,10 @@ impl AceApp {
         let Ok(table_ref) = ace_sql::updatable_select_table(&sql) else {
             return;
         };
-        let database = table_ref
-            .database
-            .clone()
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| s.object_schema().to_string());
+        let Some(database) = Self::resolved_query_result_schema(s, table_ref.database.as_deref())
+        else {
+            return;
+        };
         if Self::query_edit_table_meta(s, &database, &table_ref.table).is_some() {
             return;
         }
@@ -614,10 +707,9 @@ impl AceApp {
                 .and_then(Result::ok);
             this.update(cx, |this, cx| {
                 if let (Some(s), Some(meta)) = (this.session_by_tab_mut(tab_id), res) {
-                    if s.query_edit_meta
-                        .as_ref()
-                        .is_none_or(|existing| existing.name == meta.name)
-                    {
+                    if s.query_edit_meta.as_ref().is_none_or(|existing| {
+                        existing.name == meta.name && existing.database == meta.database
+                    }) {
                         s.query_edit_meta = Some(meta);
                     }
                 }
@@ -787,6 +879,11 @@ impl AceApp {
         editor.update(cx, |e, cx| e.set_value(formatted, window, cx));
     }
 
+    /// Run EXPLAIN for the current statement without modifying the editor.
+    ///
+    /// Uses the same rule as "run current": if text is selected, that selection is
+    /// explained; otherwise the statement at the caret is explained. Other
+    /// statements in the editor are not executed.
     pub(crate) fn explain_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.active_tab().session.as_ref() else {
             return;
@@ -1004,15 +1101,39 @@ impl AceApp {
         };
         let source_sql = Self::current_query_source_sql(s);
         let dialect = s.conn.dialect();
-        let current_db = s.object_schema().to_string();
-        let table_guess = source_sql
+        let parsed_ref = source_sql
             .as_deref()
-            .and_then(|sql| ace_sql::updatable_select_table(sql).ok())
-            .map(|t| (t.database.unwrap_or_else(|| current_db.clone()), t.table));
-        let object_is_view = table_guess
-            .as_ref()
-            .map(|(_, table)| Self::object_is_view(s, table))
-            .unwrap_or(false);
+            .and_then(|sql| ace_sql::updatable_select_table(sql).ok());
+        let resolved_schema = Self::resolved_query_result_schema(
+            s,
+            parsed_ref.as_ref().and_then(|t| t.database.as_deref()),
+        );
+        if s.uses_schema_browser() && resolved_schema.is_none() {
+            if let Some(tbl) = parsed_ref.as_ref().map(|t| t.table.as_str()) {
+                self.show_query_edit_notice(
+                    t_str(Msg::CannotDeleteRows),
+                    tf(Msg::QuerySourceSchemaUnknown, &[("table", tbl)]),
+                    cx,
+                );
+                return;
+            }
+        }
+        let current_db = resolved_schema.unwrap_or_default();
+        let table_guess = parsed_ref.map(|t| {
+            (
+                t.database
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or_else(|| current_db.clone()),
+                t.table,
+            )
+        });
+        let origin_is_view = Self::current_query_origin(s).and_then(|o| o.resolved_is_view);
+        let object_is_view = origin_is_view.unwrap_or_else(|| {
+            table_guess
+                .as_ref()
+                .map(|(db, table)| Self::object_is_view(s, db, table))
+                .unwrap_or(false)
+        });
         let meta = table_guess
             .as_ref()
             .and_then(|(db, table)| Self::query_edit_table_meta(s, db, table).cloned());
@@ -1042,6 +1163,14 @@ impl AceApp {
                 } else {
                     database
                 };
+                if db.is_empty() && s.uses_schema_browser() {
+                    self.show_query_edit_notice(
+                        t_str(Msg::CannotDeleteRows),
+                        tf(Msg::QuerySourceSchemaUnknown, &[("table", &table)]),
+                        cx,
+                    );
+                    return;
+                }
                 self.fetch_meta_then_prepare_delete(tab_id, db, table, pending, window, cx);
             }
             Err(err) => {
@@ -1306,6 +1435,31 @@ fn explain_statement(source: &str, selected: &str, cursor: usize) -> Option<Stri
     .then(|| format!("EXPLAIN {}", statement.sql))
 }
 
+fn resolve_query_schema_for_edit(
+    uses_schema_browser: bool,
+    query_schema: &str,
+    origin: Option<&QueryResultOrigin>,
+    explicit_from_sql: Option<&str>,
+) -> Option<String> {
+    if let Some(db) = explicit_from_sql.filter(|s| !s.is_empty()) {
+        return Some(db.to_string());
+    }
+    if let Some(schema) = origin
+        .and_then(|o| o.resolved_schema.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(schema.to_string());
+    }
+    if !uses_schema_browser && !query_schema.is_empty() {
+        return Some(query_schema.to_string());
+    }
+    None
+}
+
+fn table_meta_matches(meta: &TableMeta, schema: &str, table: &str) -> bool {
+    meta.name == table && meta.database == schema
+}
+
 #[cfg(test)]
 mod explain_tests {
     use super::explain_statement;
@@ -1324,5 +1478,72 @@ mod explain_tests {
         assert!(explain_statement(sql, sql, 14).is_none());
         assert!(explain_statement("ANALYZE accounts", "", 0).is_none());
         assert!(explain_statement("EXPLAIN ANALYZE SELECT 1", "", 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_query_schema_for_edit, table_meta_matches};
+    use crate::gui::state::QueryResultOrigin;
+    use ace_driver::meta::TableMeta;
+
+    fn meta(schema: &str, table: &str) -> TableMeta {
+        TableMeta {
+            name: table.into(),
+            database: schema.into(),
+            engine: None,
+            charset: None,
+            collation: None,
+            comment: None,
+            auto_increment: None,
+            create_options: None,
+            columns: Vec::new(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            create_sql: None,
+        }
+    }
+
+    #[test]
+    fn postgres_unqualified_query_uses_execution_origin_and_refuses_unknown() {
+        let resolved_origin = QueryResultOrigin {
+            source_sql: "SELECT * FROM users".into(),
+            resolved_schema: Some("public".into()),
+            resolved_is_view: Some(false),
+        };
+        assert_eq!(
+            resolve_query_schema_for_edit(true, "business", Some(&resolved_origin), None),
+            Some("public".into())
+        );
+
+        let unknown_origin = QueryResultOrigin {
+            source_sql: "SELECT * FROM users".into(),
+            resolved_schema: None,
+            resolved_is_view: None,
+        };
+        // Even if query_schema or sidebar schema is set, unknown origin must refuse edit.
+        assert_eq!(
+            resolve_query_schema_for_edit(true, "public", Some(&unknown_origin), None),
+            None
+        );
+
+        // Explicit schema in SQL always wins.
+        assert_eq!(
+            resolve_query_schema_for_edit(
+                true,
+                "public",
+                Some(&unknown_origin),
+                Some("business")
+            ),
+            Some("business".into())
+        );
+    }
+
+    #[test]
+    fn table_meta_matching_requires_both_schema_and_table_name() {
+        let public_users = meta("public", "users");
+        assert!(table_meta_matches(&public_users, "public", "users"));
+        assert!(!table_meta_matches(&public_users, "business", "users"));
+        assert!(!table_meta_matches(&public_users, "", "users"));
     }
 }

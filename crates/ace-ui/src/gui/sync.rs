@@ -359,7 +359,7 @@ impl AceApp {
         };
         let source = Site::from_session(s);
         let tables: Vec<(String, bool)> = s
-            .objects
+            .current_objects()
             .iter()
             .filter(|o| o.kind == ObjectKind::Table)
             .map(|o| (o.name.clone(), table.as_ref() == Some(&o.name)))
@@ -674,13 +674,14 @@ impl AceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Fast path: reuse table list from an open tab pointing at the exact same endpoint.
+        // Fast path: reuse table list from an open tab pointing at the exact same endpoint
+        // when that schema's object list is already cached.
         let open_tables: Option<Vec<String>> = self.tabs.iter().find_map(|tab| {
             let s = tab.session.as_ref()?;
             let site = Site::from_session(s);
-            if same_endpoint(&site, &source) {
+            if same_endpoint(&site, &source) && s.has_schema_objects_loaded(&source.schema) {
                 Some(
-                    s.objects
+                    s.objects_in_schema(&source.schema)
                         .iter()
                         .filter(|o| o.kind == ObjectKind::Table)
                         .map(|o| o.name.clone())
@@ -960,12 +961,9 @@ impl AceApp {
                                     x.conn.id() == conn_id && x.object_schema() == target_schema
                                 })
                             {
-                                dst.schema_catalog.set_objects(
-                                    dst.current_db.clone(),
-                                    dst.current_schema.clone(),
-                                    &objects,
-                                );
-                                dst.objects = objects;
+                                dst.replace_schema_objects(&target_schema, objects.clone());
+                                dst.schema_catalog
+                                    .set_schema_tables(&target_schema, &objects);
                             }
                         }
                     }

@@ -8,7 +8,7 @@ mod queries;
 pub use connection::PostgresConnection;
 pub use driver::PostgresDriver;
 pub use queries::{
-    DEFAULT_SCHEMA, LIST_OBJECTS_SQL, PROCESS_LIST_SQL, TABLE_COLUMNS_SQL,
+    DEFAULT_SCHEMA, LIST_OBJECTS_SQL, LIST_ROUTINES_SQL, LIST_SCHEMAS_SQL, PROCESS_LIST_SQL, TABLE_COLUMNS_SQL,
     TABLE_KEY_CONSTRAINTS_SQL,
 };
 

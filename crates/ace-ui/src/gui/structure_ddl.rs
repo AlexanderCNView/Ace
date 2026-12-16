@@ -13,9 +13,12 @@ use crate::gui::runtime::{
     exec_single_sql, fetch_structure, load_ddl_catalog, open_raw_connection, tokio_rt,
     LoggedConnection,
 };
-use crate::gui::state::{ConfirmAction, LoadingScope, ModalState, NoticeTone};
+use crate::gui::state::{
+    object_allows, ConfirmAction, LoadingScope, ModalState, NoticeTone, ObjectAction,
+};
 use crate::i18n::{t, t_str, tf, Msg};
 use ace_core::{AceResult, EngineKind};
+use ace_driver::meta::ObjectKind;
 use ace_driver::Connection;
 use ace_sql::schema::{default_length_for, length_placeholder_for, type_length_spec};
 use ace_sql::{ColumnSpec, DdlError};
@@ -344,13 +347,13 @@ impl AceApp {
                 .await
                 .unwrap_or_else(|e| Err(ace_core::AceError::Query(e.to_string())));
             this.update_in(cx, |this, window, cx| {
+                let mut created_schema: Option<String> = None;
                 if let Some(s) = this.session_by_tab_mut(tab_id) {
                     s.loading.end(LoadingScope::Objects);
                     match res {
                         Ok(_) => {
                             s.status = tf(Msg::CreatedTable, &[("table", &tbl)]);
-                            this.refresh_current_database_objects(window, cx);
-                            this.select_table(tbl, window, cx);
+                            created_schema = Some(s.object_schema().to_string());
                         }
                         Err(e) => {
                             this.show_error_notice_for_tab(
@@ -362,6 +365,10 @@ impl AceApp {
                         }
                     }
                 }
+                if let Some(schema) = created_schema {
+                    this.refresh_schema_objects(schema.clone(), window, cx);
+                    this.select_sidebar_object(schema, tbl, ObjectKind::Table, window, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -370,32 +377,54 @@ impl AceApp {
     }
 
     pub(crate) fn open_rename_table_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tbl) = self
-            .active_tab()
-            .session
-            .as_ref()
-            .and_then(|s| s.selected_table.clone())
-        else {
+        let Some((schema, tbl, kind)) = self.active_tab().session.as_ref().and_then(|s| {
+            let tbl = s.selected_table.clone()?;
+            let schema = s.object_schema().to_string();
+            let kind = s.resolved_object_kind(&schema, &tbl);
+            Some((schema, tbl, kind))
+        }) else {
             return;
         };
-        self.open_rename_table_modal_for(tbl, window, cx);
+        self.open_rename_table_modal_for(schema, tbl, kind, window, cx);
     }
 
     pub(crate) fn open_rename_table_modal_for(
         &mut self,
+        schema: String,
         tbl: String,
+        kind: Option<ObjectKind>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (engine, resolved_kind) = {
+            let Some(s) = self.active_tab().session.as_ref() else {
+                return;
+            };
+            (s.info.engine, kind.or_else(|| s.resolved_object_kind(&schema, &tbl)))
+        };
+        let Some(kind) =
+            resolved_kind.filter(|k| object_allows(engine, Some(*k), ObjectAction::Rename))
+        else {
+            self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+            return;
+        };
         self.modal = Some(ModalState::RenameTable {
+            schema,
             old_name: tbl.clone(),
+            kind,
             new_name: new_input(window, cx, tbl, t(Msg::NewTableName), false),
         });
         cx.notify();
     }
 
     pub(crate) fn commit_rename_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ModalState::RenameTable { old_name, new_name }) = self.modal.take() else {
+        let Some(ModalState::RenameTable {
+            schema,
+            old_name,
+            kind,
+            new_name,
+        }) = self.modal.take()
+        else {
             return;
         };
         let new_tbl = read_input_val(&new_name, cx).trim().to_string();
@@ -403,15 +432,47 @@ impl AceApp {
             return;
         }
         let tab_id = self.active_tab().id;
+        let engine = match self.active_tab().session.as_ref() {
+            Some(s) => s.info.engine,
+            None => return,
+        };
+        if !object_allows(engine, Some(kind), ObjectAction::Rename) {
+            self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+            return;
+        }
+        let sql = match kind {
+            ObjectKind::Table => ace_sql::rename_table_sql(engine, &schema, &old_name, &new_tbl),
+            ObjectKind::View => match ace_sql::rename_view_sql(engine, &schema, &old_name, &new_tbl)
+            {
+                Some(sql) => sql,
+                None => {
+                    self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+                    return;
+                }
+            },
+            ObjectKind::MaterializedView => {
+                match ace_sql::rename_materialized_view_sql(engine, &schema, &old_name, &new_tbl) {
+                    Some(sql) => sql,
+                    None => {
+                        self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+                        return;
+                    }
+                }
+            }
+            _ => {
+                self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+                return;
+            }
+        };
         let Some(s) = self.active_tab_mut().session.as_mut() else {
             return;
         };
-        let sql = ace_sql::rename_table_sql(s.info.engine, s.object_schema(), &old_name, &new_tbl);
         let conn = s.conn.clone();
         s.loading
             .begin(LoadingScope::Objects, t_str(Msg::RenamingTable));
         cx.notify();
 
+        let schema_for_cb = schema.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = tokio_rt()
                 .spawn(async move { exec_single_sql(&conn, &sql).await })
@@ -419,13 +480,11 @@ impl AceApp {
                 .unwrap_or_else(|e| Err(ace_core::AceError::Query(e.to_string())));
             this.update_in(cx, |this, window, cx| {
                 let mut renamed = false;
-                let mut schema = String::new();
                 if let Some(s) = this.session_by_tab_mut(tab_id) {
                     s.loading.end(LoadingScope::Objects);
                     match res {
                         Ok(_) => {
                             s.status = tf(Msg::RenamedTo, &[("name", &new_tbl)]);
-                            schema = s.object_schema().to_string();
                             renamed = true;
                         }
                         Err(e) => {
@@ -439,9 +498,9 @@ impl AceApp {
                     }
                 }
                 if renamed {
-                    this.retarget_pinned_table(&schema, &old_name, &new_tbl);
-                    this.refresh_current_database_objects(window, cx);
-                    this.select_table(new_tbl, window, cx);
+                    this.retarget_pinned_table(&schema_for_cb, &old_name, &new_tbl);
+                    this.refresh_schema_objects(schema_for_cb.clone(), window, cx);
+                    this.select_sidebar_object(schema_for_cb, new_tbl, kind, window, cx);
                 }
                 cx.notify();
             })
@@ -451,33 +510,50 @@ impl AceApp {
     }
 
     pub(crate) fn request_drop_selected_table(&mut self, cx: &mut Context<Self>) {
-        let Some(tbl) = self
-            .active_tab()
-            .session
-            .as_ref()
-            .and_then(|s| s.selected_table.clone())
-        else {
+        let Some((schema, tbl, kind)) = self.active_tab().session.as_ref().and_then(|s| {
+            let tbl = s.selected_table.clone()?;
+            let schema = s.object_schema().to_string();
+            let kind = s.resolved_object_kind(&schema, &tbl);
+            Some((schema, tbl, kind))
+        }) else {
             return;
         };
-        self.request_drop_table(tbl, cx);
+        self.request_drop_table(schema, tbl, kind, cx);
     }
 
-    pub(crate) fn request_drop_table(&mut self, tbl: String, cx: &mut Context<Self>) {
-        let Some(s) = self.active_tab().session.as_ref() else {
+    pub(crate) fn request_drop_table(
+        &mut self,
+        schema: String,
+        tbl: String,
+        kind: Option<ObjectKind>,
+        cx: &mut Context<Self>,
+    ) {
+        let (engine, resolved_kind) = {
+            let Some(s) = self.active_tab().session.as_ref() else {
+                return;
+            };
+            let k = kind.or_else(|| s.resolved_object_kind(&schema, &tbl));
+            (s.info.engine, k)
+        };
+        let Some(kind) =
+            resolved_kind.filter(|k| object_allows(engine, Some(*k), ObjectAction::Drop))
+        else {
+            self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
             return;
         };
-        let is_view = s
-            .objects
-            .iter()
-            .any(|o| o.name == tbl && o.kind == ace_driver::meta::ObjectKind::View);
-        let sql = if is_view {
-            format!(
-                "DROP VIEW {}",
-                ace_sql::qualify(s.info.engine, s.object_schema(), &tbl)
-            )
-        } else {
-            ace_sql::drop_table_sql(s.info.engine, s.object_schema(), &tbl)
+        let sql = match kind {
+            ObjectKind::Table => ace_sql::drop_table_sql(engine, &schema, &tbl),
+            ObjectKind::View => format!("DROP VIEW {}", ace_sql::qualify(engine, &schema, &tbl)),
+            ObjectKind::MaterializedView => format!(
+                "DROP MATERIALIZED VIEW {}",
+                ace_sql::qualify(engine, &schema, &tbl)
+            ),
+            _ => {
+                self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+                return;
+            }
         };
+        let is_view = matches!(kind, ObjectKind::View | ObjectKind::MaterializedView);
         let (title, message, label) = if is_view {
             (
                 tf(Msg::DropViewTitle, &[("table", &tbl)]),
@@ -496,47 +572,87 @@ impl AceApp {
             message,
             confirm_label: label,
             sql: Some(sql),
-            action: ConfirmAction::DropTable(tbl),
+            action: ConfirmAction::DropTable {
+                schema,
+                table: tbl,
+                kind,
+            },
         });
         cx.notify();
     }
 
     pub(crate) fn request_truncate_selected_table(&mut self, cx: &mut Context<Self>) {
-        let Some(tbl) = self
-            .active_tab()
-            .session
-            .as_ref()
-            .and_then(|s| s.selected_table.clone())
-        else {
+        let Some((schema, tbl, kind)) = self.active_tab().session.as_ref().and_then(|s| {
+            let tbl = s.selected_table.clone()?;
+            let schema = s.object_schema().to_string();
+            let kind = s.resolved_object_kind(&schema, &tbl);
+            Some((schema, tbl, kind))
+        }) else {
             return;
         };
-        self.request_truncate_table(tbl, cx);
+        self.request_truncate_table(schema, tbl, kind, cx);
     }
 
-    pub(crate) fn request_truncate_table(&mut self, tbl: String, cx: &mut Context<Self>) {
-        let Some(s) = self.active_tab().session.as_ref() else {
+    pub(crate) fn request_truncate_table(
+        &mut self,
+        schema: String,
+        tbl: String,
+        kind: Option<ObjectKind>,
+        cx: &mut Context<Self>,
+    ) {
+        let (engine, resolved_kind) = {
+            let Some(s) = self.active_tab().session.as_ref() else {
+                return;
+            };
+            let k = kind.or_else(|| s.resolved_object_kind(&schema, &tbl));
+            (s.info.engine, k)
+        };
+        let Some(kind) =
+            resolved_kind.filter(|k| object_allows(engine, Some(*k), ObjectAction::Truncate))
+        else {
+            self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
             return;
         };
-        let sql = ace_sql::truncate_table_sql(s.info.engine, s.object_schema(), &tbl);
+        let sql = ace_sql::truncate_table_sql(engine, &schema, &tbl);
         self.modal = Some(ModalState::Confirm {
             title: tf(Msg::TruncateTableTitle, &[("table", &tbl)]),
             message: tf(Msg::TruncateTableMessage, &[("table", &tbl)]),
             confirm_label: t_str(Msg::Truncate).to_string(),
             sql: Some(sql),
-            action: ConfirmAction::TruncateTable(tbl),
+            action: ConfirmAction::TruncateTable {
+                schema,
+                table: tbl,
+                kind,
+            },
         });
         cx.notify();
     }
 
     pub(crate) fn open_duplicate_table_modal_for(
         &mut self,
+        schema: String,
         tbl: String,
+        kind: Option<ObjectKind>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (engine, resolved_kind) = {
+            let Some(s) = self.active_tab().session.as_ref() else {
+                return;
+            };
+            (s.info.engine, kind.or_else(|| s.resolved_object_kind(&schema, &tbl)))
+        };
+        let Some(kind) =
+            resolved_kind.filter(|k| object_allows(engine, Some(*k), ObjectAction::Duplicate))
+        else {
+            self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+            return;
+        };
         let default_name = crate::gui::table_list_menu::default_duplicate_table_name(&tbl);
         self.modal = Some(ModalState::DuplicateTable {
+            schema,
             old_name: tbl,
+            kind,
             new_name: new_input(window, cx, default_name, t(Msg::NewTableName), false),
             copy_content: false,
         });
@@ -545,13 +661,23 @@ impl AceApp {
 
     pub(crate) fn commit_duplicate_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ModalState::DuplicateTable {
+            schema,
             old_name,
+            kind,
             new_name,
             copy_content,
         }) = self.modal.take()
         else {
             return;
         };
+        let engine = match self.active_tab().session.as_ref() {
+            Some(s) => s.info.engine,
+            None => return,
+        };
+        if !object_allows(engine, Some(kind), ObjectAction::Duplicate) {
+            self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+            return;
+        }
         let new_tbl = read_input_val(&new_name, cx).trim().to_string();
         if new_tbl.is_empty() || new_tbl == old_name {
             return;
@@ -561,7 +687,6 @@ impl AceApp {
             return;
         };
         let engine = s.info.engine;
-        let schema = s.object_schema().to_owned();
         let conn = s.conn.clone();
         let session_id = conn.id();
         let oracle_connection = (engine == EngineKind::Oracle)
@@ -569,12 +694,31 @@ impl AceApp {
         let create_sql = s
             .table_meta
             .as_ref()
-            .filter(|m| m.name == old_name)
+            .filter(|m| m.name == old_name && m.database == schema)
             .and_then(|m| m.create_sql.clone());
+        let sqls = if oracle_connection.is_some() {
+            Vec::new()
+        } else {
+            match ace_sql::duplicate_table_sqls(
+                engine,
+                &schema,
+                &old_name,
+                &new_tbl,
+                copy_content,
+                create_sql.as_deref(),
+            ) {
+                Ok(sqls) => sqls,
+                Err(e) => {
+                    self.show_error_notice(t_str(Msg::DuplicateTable), ddl_error_message(&e), cx);
+                    return;
+                }
+            }
+        };
         s.loading
             .begin(LoadingScope::Objects, t_str(Msg::DuplicatingTable));
         cx.notify();
 
+        let schema_for_cb = schema.clone();
         cx.spawn_in(window, async move |this, cx| {
             let source = old_name.clone();
             let destination = new_tbl.clone();
@@ -599,15 +743,6 @@ impl AceApp {
                         let _ = endpoint.connection.close().await;
                         return result;
                     }
-                    let sqls = ace_sql::duplicate_table_sqls(
-                        engine,
-                        &namespace,
-                        &source,
-                        &destination,
-                        copy_content,
-                        create_sql.as_deref(),
-                    )
-                    .map_err(|error| ace_core::AceError::msg(error.to_string()))?;
                     for sql in sqls {
                         exec_single_sql(&conn, &sql).await?;
                     }
@@ -616,23 +751,19 @@ impl AceApp {
                 .await
                 .unwrap_or_else(|e| Err(ace_core::AceError::Query(e.to_string())));
             this.update_in(cx, |this, window, cx| {
+                let mut duplicated = false;
                 if let Some(s) = this.session_by_tab_mut(tab_id) {
                     if s.conn.id() != session_id {
                         return;
                     }
                     s.loading.end(LoadingScope::Objects);
-                    if s.object_schema() != schema {
-                        cx.notify();
-                        return;
-                    }
                     match res {
                         Ok(_) => {
                             s.status = tf(
                                 Msg::TableDuplicated,
                                 &[("from", &old_name), ("to", &new_tbl)],
                             );
-                            this.refresh_database_objects_in(tab_id, window, cx);
-                            this.select_table_in(tab_id, new_tbl, window, cx);
+                            duplicated = true;
                         }
                         Err(e) => {
                             this.show_error_notice_for_tab(
@@ -643,6 +774,10 @@ impl AceApp {
                             );
                         }
                     }
+                }
+                if duplicated {
+                    this.refresh_schema_objects(schema_for_cb.clone(), window, cx);
+                    this.select_sidebar_object(schema_for_cb, new_tbl, kind, window, cx);
                 }
                 cx.notify();
             })
@@ -952,12 +1087,12 @@ impl AceApp {
     }
 
     pub(crate) fn open_add_column_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(table) = self
-            .active_tab()
-            .session
-            .as_ref()
-            .and_then(|s| s.selected_table.clone())
-        else {
+        let Some(table) = self.active_tab().session.as_ref().and_then(|s| {
+            if !s.can_perform_on_selected(ObjectAction::EditStructure) {
+                return None;
+            }
+            s.selected_table.clone()
+        }) else {
             return;
         };
         self.open_column_modal(window, cx, table, None);
@@ -971,6 +1106,9 @@ impl AceApp {
         let Some(s) = self.active_tab().session.as_ref() else {
             return;
         };
+        if !s.can_perform_on_selected(ObjectAction::EditStructure) {
+            return;
+        }
         let engine = s.info.engine;
         let Some(table) = s.selected_table.clone() else {
             return;
@@ -1087,6 +1225,9 @@ impl AceApp {
         let Some(s) = self.active_tab().session.as_ref() else {
             return;
         };
+        if !s.can_perform_on_selected(ObjectAction::EditStructure) {
+            return;
+        }
         let Some(table) = s.selected_table.clone() else {
             return;
         };
@@ -1116,12 +1257,12 @@ impl AceApp {
     }
 
     pub(crate) fn open_add_index_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(table) = self
-            .active_tab()
-            .session
-            .as_ref()
-            .and_then(|s| s.selected_table.clone())
-        else {
+        let Some(table) = self.active_tab().session.as_ref().and_then(|s| {
+            if !s.can_perform_on_selected(ObjectAction::EditStructure) {
+                return None;
+            }
+            s.selected_table.clone()
+        }) else {
             return;
         };
         self.modal = Some(ModalState::AddIndex {
@@ -1182,6 +1323,9 @@ impl AceApp {
         let Some(s) = self.active_tab().session.as_ref() else {
             return;
         };
+        if !s.can_perform_on_selected(ObjectAction::EditStructure) {
+            return;
+        }
         let Some(table) = s.selected_table.clone() else {
             return;
         };
@@ -1218,12 +1362,12 @@ impl AceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(table) = self
-            .active_tab()
-            .session
-            .as_ref()
-            .and_then(|s| s.selected_table.clone())
-        else {
+        let Some(table) = self.active_tab().session.as_ref().and_then(|s| {
+            if !s.can_perform_on_selected(ObjectAction::EditStructure) {
+                return None;
+            }
+            s.selected_table.clone()
+        }) else {
             return;
         };
         self.modal = Some(ModalState::AddForeignKey {
@@ -1322,6 +1466,9 @@ impl AceApp {
         let Some(s) = self.active_tab().session.as_ref() else {
             return;
         };
+        if !s.can_perform_on_selected(ObjectAction::EditStructure) {
+            return;
+        }
         let Some(table) = s.selected_table.clone() else {
             return;
         };
@@ -1354,12 +1501,12 @@ impl AceApp {
     }
 
     pub(crate) fn open_add_trigger_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(table) = self
-            .active_tab()
-            .session
-            .as_ref()
-            .and_then(|s| s.selected_table.clone())
-        else {
+        let Some(table) = self.active_tab().session.as_ref().and_then(|s| {
+            if !s.can_perform_on_selected(ObjectAction::EditStructure) {
+                return None;
+            }
+            s.selected_table.clone()
+        }) else {
             return;
         };
         self.modal = Some(ModalState::AddTrigger {
@@ -1418,6 +1565,9 @@ impl AceApp {
         let Some(s) = self.active_tab().session.as_ref() else {
             return;
         };
+        if !s.can_perform_on_selected(ObjectAction::EditStructure) {
+            return;
+        }
         let Some(row_ix) = s.selected_trigger_row else {
             self.set_session_status(t_str(Msg::SelectATriggerFirst), cx);
             return;
@@ -1442,6 +1592,9 @@ impl AceApp {
         let Some(s) = self.active_tab().session.as_ref() else {
             return;
         };
+        if !s.can_perform_on_selected(ObjectAction::EditStructure) {
+            return;
+        }
         let Some(table) = s.selected_table.clone() else {
             return;
         };
@@ -1475,6 +1628,9 @@ impl AceApp {
         let Some(s) = self.active_tab().session.as_ref() else {
             return;
         };
+        if !s.can_perform_on_selected(ObjectAction::EditStructure) {
+            return;
+        }
         let Some(table) = s.selected_table.clone() else {
             return;
         };
@@ -1649,7 +1805,8 @@ impl AceApp {
                         Ok(_) => {
                             s.status = ok_msg.into();
                             if let Some(table) = s.selected_table.clone() {
-                                this.select_table_in(tab_id, table, window, cx);
+                                let kind = s.selected_kind;
+                                this.select_table_kind_in(tab_id, table, kind, window, cx);
                             }
                         }
                         Err(e) => {

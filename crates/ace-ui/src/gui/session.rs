@@ -9,12 +9,14 @@ use crate::gui::root::{
 };
 use crate::gui::runtime::{
     connect_session, expand_home, fetch_database_columns, fetch_structure, fetch_table_page,
-    index_rows, relation_rows, structure_column_rows, test_connection, tokio_rt, trigger_rows,
+    index_rows, relation_rows, relation_table_names, structure_column_rows, test_connection,
+    tokio_rt, trigger_rows,
 };
 use crate::gui::sql_complete::{ColumnHint, SchemaCatalog, SqlCompletionProvider};
 use crate::gui::sql_highlight::sql_highlighter_factory;
 use crate::gui::state::{
-    LoadingScope, LoadingTracker, ModalState, NoticeTone, QueryDrawerTab, WorkspaceSession,
+    LoadingScope, LoadingTracker, ModalState, NoticeTone, ObjectAction, QueryDrawerTab,
+    WorkspaceSession,
 };
 use crate::gui::window_tabs::{snapshot_for_duplicate, DuplicateTabSnapshot};
 use crate::i18n::{filter_ops_localized, t, t_str, tf, Msg};
@@ -23,7 +25,7 @@ use ace_core::{
     validate_connection, AceResult, ConnectionInfo, ConnectionMethod, EngineKind, SshOptions,
     SslOptions, TimeZoneMode, VaultOptions,
 };
-use ace_driver::meta::{TableMeta, TriggerMeta};
+use ace_driver::meta::{ObjectKind, TableMeta, TriggerMeta};
 use ace_driver::query::CancelToken;
 use ace_sql::database_switch_reconnects;
 use ace_store::HistoryStore;
@@ -32,6 +34,7 @@ use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::component::IndexPath;
 use gpui_kit::*;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use uuid::Uuid;
 
@@ -394,6 +397,7 @@ impl AceApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut schema_to_expand: Option<String> = None;
         if let Some(session) = self.session_by_tab_mut(tab_id) {
             session.main_tab = restore.main_tab;
             let editor = session.query_editor.clone();
@@ -402,9 +406,27 @@ impl AceApp {
                     e.set_value(restore.query_sql.clone(), window, cx)
                 });
             }
+            if session.uses_schema_browser() {
+                if let Some(schema) = restore.selected_schema.as_deref().filter(|s| !s.is_empty()) {
+                    session.current_schema = schema.to_string();
+                    if let Some(objs) = session.schema_objects.get(schema).cloned() {
+                        session.objects = objs;
+                        session.expanded_schemas.insert(schema.to_string());
+                    } else if session.schemas.iter().any(|s| s == schema) {
+                        schema_to_expand = Some(schema.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(schema) = schema_to_expand {
+            self.expand_schema_in(tab_id, schema, window, cx);
         }
         if let Some(table) = restore.selected_table.filter(|t| !t.is_empty()) {
-            self.select_table_in(tab_id, table, window, cx);
+            let kind = restore.selected_kind.or_else(|| {
+                self.session_by_tab_mut(tab_id)
+                    .and_then(|s| s.infer_object_kind(s.object_schema(), &table))
+            });
+            self.select_table_kind_in(tab_id, table, kind, window, cx);
         }
     }
 
@@ -513,23 +535,33 @@ impl AceApp {
         let console_filter = new_input(window, cx, "", t(Msg::FilterConsole), false);
         let schema_catalog = SchemaCatalog::new();
         schema_catalog.set_databases(bundle.databases.clone());
-        schema_catalog.set_objects(
-            bundle.current_db.clone(),
-            bundle.current_schema.clone(),
-            &bundle.objects,
-        );
+        schema_catalog.set_schemas(bundle.schemas.clone());
+        if bundle.query_schema == bundle.current_schema {
+            schema_catalog.set_objects(
+                bundle.current_db.clone(),
+                bundle.query_schema.clone(),
+                &bundle.objects,
+            );
+        } else {
+            schema_catalog.set_objects(
+                bundle.current_db.clone(),
+                bundle.query_schema.clone(),
+                &[],
+            );
+            schema_catalog.set_schema_tables(&bundle.current_schema, &bundle.objects);
+        }
 
         // Silently load all column definitions for SQL autocomplete in the background
         {
             let raw_conn = bundle.raw_conn.clone();
             let engine = info.engine;
             let db_for_cols = bundle.current_schema.clone();
-            let tbl_names: Vec<String> = bundle.objects.iter().map(|o| o.name.clone()).collect();
+            let tbl_names = relation_table_names(&bundle.objects);
             let catalog_bg = schema_catalog.clone();
             tokio_rt().spawn(async move {
                 let cols =
                     fetch_database_columns(&raw_conn, engine, &db_for_cols, &tbl_names).await;
-                catalog_bg.set_all_columns(cols);
+                catalog_bg.set_schema_columns(&db_for_cols, cols);
             });
         }
 
@@ -558,11 +590,20 @@ impl AceApp {
             databases: bundle.databases,
             current_db: bundle.current_db,
             current_schema: bundle.current_schema,
+            query_schema: bundle.query_schema,
+            schemas: bundle.schemas,
+            schema_objects: bundle.schema_objects,
+            expanded_schemas: bundle.expanded_schemas,
+            collapsed_sidebar_groups: HashSet::new(),
             db_select,
             objects: bundle.objects,
             object_filter,
             object_list_scroll: UniformListScrollHandle::new(),
+            search_matches: HashMap::new(),
+            search_query: String::new(),
+            search_seq: 0,
             selected_table: None,
+            selected_kind: None,
             main_tab: MainViewTab::Content,
             table_meta: None,
             triggers: Vec::new(),
@@ -597,6 +638,7 @@ impl AceApp {
             query_editor,
             query_results: Vec::new(),
             query_source_sqls: Vec::new(),
+            query_result_origins: Vec::new(),
             active_result_idx: 0,
             query_result_table,
             query_message: String::new(),
@@ -611,6 +653,8 @@ impl AceApp {
             status: bundle.status,
             loading: LoadingTracker::default(),
             table_load_seq: 0,
+            objects_load_seq: 0,
+            schema_load_seqs: HashMap::new(),
             active_cancel: None,
             subscriptions: Vec::new(),
         };
@@ -830,17 +874,25 @@ impl AceApp {
         );
         subscriptions.push(qres_sub);
 
-        for live_filter in [&session.object_filter, &session.console_filter] {
-            subscriptions.push(cx.subscribe_in(
-                live_filter,
-                window,
-                |_this, _, ev: &InputEvent, _w, cx| {
-                    if matches!(ev, InputEvent::Change) {
-                        cx.notify();
-                    }
-                },
-            ));
-        }
+        subscriptions.push(cx.subscribe_in(
+            &session.object_filter,
+            window,
+            move |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.schedule_schema_search(tab_id, window, cx);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &session.console_filter,
+            window,
+            |_this, _, ev: &InputEvent, _w, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
 
         let qed_sub = cx.subscribe_in(
             &session.query_editor,
@@ -1113,6 +1165,11 @@ impl AceApp {
         }
         let conn = session.conn.clone();
         let is_oracle = session.info.engine == EngineKind::Oracle;
+        let expected_conn_id = conn.id();
+        session.objects_load_seq = session.objects_load_seq.wrapping_add(1);
+        session.invalidate_all_schema_loads();
+        session.search_seq = session.search_seq.wrapping_add(1);
+        let req_seq = session.objects_load_seq;
         session.loading.begin(
             LoadingScope::Objects,
             tf(Msg::LoadingDatabase, &[("name", &database)]),
@@ -1138,34 +1195,62 @@ impl AceApp {
             this.update_in(cx, |this, window, cx| {
                 if let Some(s) = this.session_by_tab_mut(tab_id) {
                     s.loading.end(LoadingScope::Objects);
+                    if s.conn.id() != expected_conn_id || s.objects_load_seq != req_seq {
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok((db, objects)) => {
                             let raw_conn = s.raw_conn.clone();
                             let engine = s.info.engine;
                             let catalog = s.schema_catalog.clone();
-                            let tbl_names: Vec<String> =
-                                objects.iter().map(|o| o.name.clone()).collect();
+                            let tbl_names = relation_table_names(&objects);
                             catalog.set_objects(db.clone(), db.clone(), &objects);
                             let db_bg = db.clone();
                             tokio_rt().spawn(async move {
                                 let cols =
                                     fetch_database_columns(&raw_conn, engine, &db_bg, &tbl_names)
                                         .await;
-                                catalog.set_all_columns(cols);
+                                catalog.set_schema_columns(&db_bg, cols);
                             });
 
                             s.current_db = db.clone();
                             s.current_schema = db.clone();
+                            s.query_schema = db.clone();
+                            s.schemas.clear();
+                            s.schema_objects.clear();
+                            s.expanded_schemas.clear();
+                            s.search_matches.clear();
+                            s.search_query.clear();
+                            s.search_seq = s.search_seq.wrapping_add(1);
+                            s.schema_load_seqs.clear();
                             s.objects = objects;
-                            s.selected_table = None;
                             s.table_load_seq = s.table_load_seq.wrapping_add(1);
+                            if let Some(prev) = s.active_cancel.take() {
+                                prev.cancel();
+                            }
+                            s.selected_table = None;
+                            s.selected_kind = None;
                             s.invalidate_row_count();
                             s.table_meta = None;
                             s.triggers.clear();
                             s.selected_cell = None;
                             s.content_columns.clear();
+                            s.query_result_origins.clear();
                             s.clear_content_page(cx);
                             s.structure_table.update(cx, |t, cx| {
+                                t.delegate_mut().clear();
+                                t.refresh(cx);
+                            });
+                            s.index_table.update(cx, |t, cx| {
+                                t.delegate_mut().clear();
+                                t.refresh(cx);
+                            });
+                            s.relation_table.update(cx, |t, cx| {
+                                t.delegate_mut().clear();
+                                t.refresh(cx);
+                            });
+                            s.trigger_table.update(cx, |t, cx| {
                                 t.delegate_mut().clear();
                                 t.refresh(cx);
                             });
@@ -1211,7 +1296,31 @@ impl AceApp {
             return;
         };
         let conn = session.conn.clone();
-        let schema = session.object_schema().to_string();
+        let expected_conn_id = conn.id();
+        let uses_schema = session.uses_schema_browser();
+        let active_schema = session.object_schema().to_string();
+        let query_schema = session.query_schema.clone();
+        let mut target_schemas: Vec<String> = if uses_schema {
+            let mut list: Vec<String> = session.expanded_schemas.iter().cloned().collect();
+            if !active_schema.is_empty() && !list.iter().any(|s| s == &active_schema) {
+                list.push(active_schema.clone());
+            }
+            if !query_schema.is_empty() && !list.iter().any(|s| s == &query_schema) {
+                list.push(query_schema.clone());
+            }
+            list
+        } else if active_schema.is_empty() {
+            Vec::new()
+        } else {
+            vec![active_schema.clone()]
+        };
+        target_schemas.sort();
+        target_schemas.dedup();
+
+        session.objects_load_seq = session.objects_load_seq.wrapping_add(1);
+        session.invalidate_all_schema_loads();
+        session.search_seq = session.search_seq.wrapping_add(1);
+        let req_seq = session.objects_load_seq;
         session
             .loading
             .begin(LoadingScope::Objects, t_str(Msg::RefreshingDatabases));
@@ -1221,43 +1330,105 @@ impl AceApp {
             let res = tokio_rt()
                 .spawn(async move {
                     let dbs = conn.list_databases().await?;
-                    let objs = if schema.is_empty() {
-                        Vec::new()
+                    let schemas = if uses_schema {
+                        conn.list_schemas().await.unwrap_or_default()
                     } else {
-                        conn.list_objects(&schema).await.unwrap_or_default()
+                        Vec::new()
                     };
-                    AceResult::Ok((dbs, objs))
+                    let mut fetched: Vec<(String, Vec<ace_driver::meta::DatabaseObject>)> =
+                        Vec::new();
+                    for sch in target_schemas {
+                        if uses_schema && !schemas.is_empty() && !schemas.iter().any(|s| s == &sch)
+                        {
+                            continue;
+                        }
+                        if let Ok(objs) = conn.list_objects(&sch).await {
+                            fetched.push((sch, objs));
+                        }
+                    }
+                    AceResult::Ok((dbs, schemas, fetched))
                 })
                 .await
                 .unwrap_or_else(|e| Err(ace_core::AceError::Query(e.to_string())));
 
             this.update_in(cx, |this, window, cx| {
+                let mut rerun_search = false;
                 if let Some(s) = this.session_by_tab_mut(tab_id) {
                     s.loading.end(LoadingScope::Objects);
+                    if s.conn.id() != expected_conn_id || s.objects_load_seq != req_seq {
+                        cx.notify();
+                        return;
+                    }
                     match res {
-                        Ok((dbs, objs)) => {
+                        Ok((dbs, schemas, fetched)) => {
                             let cur = s.current_db.clone();
                             s.schema_catalog.set_databases(dbs.clone());
-                            s.schema_catalog.set_objects(
-                                cur.clone(),
-                                s.current_schema.clone(),
-                                &objs,
-                            );
-                            let raw_conn = s.raw_conn.clone();
-                            let engine = s.info.engine;
-                            let catalog = s.schema_catalog.clone();
-                            let tbl_names: Vec<String> =
-                                objs.iter().map(|o| o.name.clone()).collect();
-                            let db_bg = s.current_schema.clone();
-                            tokio_rt().spawn(async move {
-                                let cols =
-                                    fetch_database_columns(&raw_conn, engine, &db_bg, &tbl_names)
+                            if s.uses_schema_browser() {
+                                let refreshed_set: HashSet<String> =
+                                    fetched.iter().map(|(sch, _)| sch.clone()).collect();
+                                s.schemas = schemas.clone();
+                                s.prune_and_invalidate_schemas(&schemas, &refreshed_set);
+                                s.schema_catalog.retain_schemas(&schemas, &refreshed_set);
+                                s.search_matches.clear();
+                                s.search_seq = s.search_seq.wrapping_add(1);
+                                rerun_search = !s.object_filter.read(cx).value().trim().is_empty();
+
+                                for (sch, objs) in &fetched {
+                                    s.replace_schema_objects(sch, objs.clone());
+                                    if sch == &active_schema {
+                                        s.expanded_schemas.insert(sch.clone());
+                                    }
+                                    s.schema_catalog.set_schema_tables(sch, objs);
+
+                                    let raw_conn = s.raw_conn.clone();
+                                    let engine = s.info.engine;
+                                    let catalog = s.schema_catalog.clone();
+                                    let tbl_names = relation_table_names(objs);
+                                    let sch_bg = sch.clone();
+                                    tokio_rt().spawn(async move {
+                                        let cols = fetch_database_columns(
+                                            &raw_conn,
+                                            engine,
+                                            &sch_bg,
+                                            &tbl_names,
+                                        )
                                         .await;
-                                catalog.set_all_columns(cols);
-                            });
+                                        catalog.set_schema_columns(&sch_bg, cols);
+                                    });
+                                }
+                                let query_sch = s.query_schema.clone();
+                                s.schema_catalog.set_active_schema(&query_sch);
+                            } else {
+                                s.schemas.clear();
+                                s.schema_objects.clear();
+                                s.expanded_schemas.clear();
+                                s.schema_catalog.set_schemas(Vec::new());
+                                let objs = fetched
+                                    .into_iter()
+                                    .next()
+                                    .map(|(_, o)| o)
+                                    .unwrap_or_default();
+                                s.schema_catalog
+                                    .set_objects(cur.clone(), active_schema.clone(), &objs);
+                                let raw_conn = s.raw_conn.clone();
+                                let engine = s.info.engine;
+                                let catalog = s.schema_catalog.clone();
+                                let tbl_names = relation_table_names(&objs);
+                                let db_bg = active_schema.clone();
+                                tokio_rt().spawn(async move {
+                                    let cols = fetch_database_columns(
+                                        &raw_conn,
+                                        engine,
+                                        &db_bg,
+                                        &tbl_names,
+                                    )
+                                    .await;
+                                    catalog.set_schema_columns(&db_bg, cols);
+                                });
+                                s.replace_schema_objects(&active_schema, objs);
+                            }
 
                             s.databases = dbs.clone();
-                            s.objects = objs;
                             let items: Vec<SharedString> =
                                 dbs.into_iter().map(Into::into).collect();
                             let sel = s
@@ -1269,13 +1440,21 @@ impl AceApp {
                                 sel_state.set_items(SearchableVec::new(items), window, cx);
                                 sel_state.set_selected_index(sel, window, cx);
                             });
+                            let total_count = if s.uses_schema_browser() {
+                                s.schema_objects.values().map(|v| v.len()).sum()
+                            } else {
+                                s.objects.len()
+                            };
                             s.status = tf(
                                 Msg::RefreshedObjects,
-                                &[("count", &s.objects.len().to_string())],
+                                &[("count", &total_count.to_string())],
                             );
                         }
                         Err(e) => s.status = tf(Msg::RefreshFailed, &[("error", &e.to_string())]),
                     }
+                }
+                if rerun_search {
+                    this.schedule_schema_search(tab_id, window, cx);
                 }
                 cx.notify();
             })
@@ -1302,59 +1481,208 @@ impl AceApp {
         let Some(session) = self.session_by_tab_mut(tab_id) else {
             return;
         };
-        if session.object_schema().is_empty() {
+        let active_schema = session.object_schema().to_string();
+        if active_schema.is_empty() && !session.uses_schema_browser() {
             return;
         }
         let conn = session.conn.clone();
-        let session_id = conn.id();
-        let schema = session.object_schema().to_string();
+        let expected_conn_id = conn.id();
+        let uses_schema = session.uses_schema_browser();
+        let query_schema = session.query_schema.clone();
+        let mut target_schemas: Vec<String> = if uses_schema {
+            let mut list: Vec<String> = session.expanded_schemas.iter().cloned().collect();
+            if !active_schema.is_empty() && !list.iter().any(|s| s == &active_schema) {
+                list.push(active_schema.clone());
+            }
+            if !query_schema.is_empty() && !list.iter().any(|s| s == &query_schema) {
+                list.push(query_schema.clone());
+            }
+            list
+        } else {
+            vec![active_schema.clone()]
+        };
+        target_schemas.sort();
+        target_schemas.dedup();
+
+        session.objects_load_seq = session.objects_load_seq.wrapping_add(1);
+        session.invalidate_all_schema_loads();
+        session.search_seq = session.search_seq.wrapping_add(1);
+        let req_seq = session.objects_load_seq;
         session
             .loading
             .begin(LoadingScope::Objects, t_str(Msg::RefreshingTables));
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
-            let requested_schema = schema.clone();
             let res = tokio_rt()
-                .spawn(async move { conn.list_objects(&requested_schema).await })
+                .spawn(async move {
+                    if uses_schema {
+                        let schemas = conn.list_schemas().await?;
+                        let mut fetched = Vec::new();
+                        for sch in target_schemas {
+                            if !schemas.iter().any(|s| s == &sch) {
+                                continue;
+                            }
+                            if let Ok(objs) = conn.list_objects(&sch).await {
+                                fetched.push((sch, objs));
+                            }
+                        }
+                        AceResult::Ok((Some(schemas), fetched))
+                    } else {
+                        let objs = conn.list_objects(&active_schema).await?;
+                        AceResult::Ok((None, vec![(active_schema, objs)]))
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| Err(ace_core::AceError::Query(e.to_string())));
+            this.update_in(cx, |this, window, cx| {
+                let mut rerun_search = false;
+                if let Some(s) = this.session_by_tab_mut(tab_id) {
+                    s.loading.end(LoadingScope::Objects);
+                    if s.conn.id() != expected_conn_id || s.objects_load_seq != req_seq {
+                        cx.notify();
+                        return;
+                    }
+                    match res {
+                        Ok((schemas_opt, fetched)) => {
+                            let cur = s.current_db.clone();
+                            if s.uses_schema_browser() {
+                                let refreshed_set: HashSet<String> =
+                                    fetched.iter().map(|(sch, _)| sch.clone()).collect();
+                                if let Some(schemas) = schemas_opt {
+                                    s.schemas = schemas.clone();
+                                    s.prune_and_invalidate_schemas(&schemas, &refreshed_set);
+                                    s.schema_catalog.retain_schemas(&schemas, &refreshed_set);
+                                }
+                                s.search_matches.clear();
+                                s.search_seq = s.search_seq.wrapping_add(1);
+                                rerun_search = !s.object_filter.read(cx).value().trim().is_empty();
+                                for (sch, objs) in &fetched {
+                                    s.replace_schema_objects(sch, objs.clone());
+                                    s.schema_catalog.set_schema_tables(sch, objs);
+
+                                    let raw_conn = s.raw_conn.clone();
+                                    let engine = s.info.engine;
+                                    let catalog = s.schema_catalog.clone();
+                                    let tbl_names = relation_table_names(objs);
+                                    let sch_bg = sch.clone();
+                                    tokio_rt().spawn(async move {
+                                        let cols = fetch_database_columns(
+                                            &raw_conn,
+                                            engine,
+                                            &sch_bg,
+                                            &tbl_names,
+                                        )
+                                        .await;
+                                        catalog.set_schema_columns(&sch_bg, cols);
+                                    });
+                                }
+                                let query_sch = s.query_schema.clone();
+                                s.schema_catalog.set_active_schema(&query_sch);
+                                let total_count: usize =
+                                    s.schema_objects.values().map(|v| v.len()).sum();
+                                s.status = tf(
+                                    Msg::ObjectsCount,
+                                    &[("count", &total_count.to_string())],
+                                );
+                            } else if let Some((sch, objs)) = fetched.into_iter().next() {
+                                s.schema_catalog
+                                    .set_objects(cur.clone(), sch.clone(), &objs);
+                                let raw_conn = s.raw_conn.clone();
+                                let engine = s.info.engine;
+                                let catalog = s.schema_catalog.clone();
+                                let tbl_names = relation_table_names(&objs);
+                                let sch_bg = sch.clone();
+                                tokio_rt().spawn(async move {
+                                    let cols = fetch_database_columns(
+                                        &raw_conn,
+                                        engine,
+                                        &sch_bg,
+                                        &tbl_names,
+                                    )
+                                    .await;
+                                    catalog.set_schema_columns(&sch_bg, cols);
+                                });
+                                let count = objs.len();
+                                s.replace_schema_objects(&sch, objs);
+                                s.status = tf(Msg::ObjectsCount, &[("count", &count.to_string())]);
+                            }
+                        }
+                        Err(e) => s.status = tf(Msg::ErrorWithMsg, &[("error", &e.to_string())]),
+                    }
+                }
+                if rerun_search {
+                    this.schedule_schema_search(tab_id, window, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Refresh a single schema's objects & autocomplete columns without touching other schemas.
+    pub(crate) fn refresh_schema_objects(
+        &mut self,
+        schema: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.active_tab().id;
+        let Some(session) = self.session_by_tab_mut(tab_id) else {
+            return;
+        };
+        if schema.is_empty() {
+            return;
+        }
+        let conn = session.conn.clone();
+        let expected_conn_id = conn.id();
+        let seq_entry = session.schema_load_seqs.entry(schema.clone()).or_insert(0);
+        *seq_entry = seq_entry.wrapping_add(1);
+        let req_seq = *seq_entry;
+        session.loading.begin(
+            LoadingScope::Objects,
+            tf(Msg::LoadingSchema, &[("name", &schema)]),
+        );
+        cx.notify();
+
+        let schema_bg = schema.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = tokio_rt()
+                .spawn(async move { conn.list_objects(&schema_bg).await })
                 .await
                 .unwrap_or_else(|e| Err(ace_core::AceError::Query(e.to_string())));
             this.update_in(cx, |this, _window, cx| {
                 if let Some(s) = this.session_by_tab_mut(tab_id) {
-                    if s.conn.id() != session_id {
-                        return;
-                    }
                     s.loading.end(LoadingScope::Objects);
-                    if s.object_schema() != schema {
+                    if s.conn.id() != expected_conn_id
+                        || s.schema_load_seqs.get(&schema).copied() != Some(req_seq)
+                    {
                         cx.notify();
                         return;
                     }
                     match res {
                         Ok(objs) => {
-                            let cur = s.current_db.clone();
-                            s.schema_catalog.set_objects(
-                                cur.clone(),
-                                s.current_schema.clone(),
-                                &objs,
-                            );
+                            let count = objs.len();
+                            s.schema_catalog.set_schema_tables(&schema, &objs);
                             let raw_conn = s.raw_conn.clone();
                             let engine = s.info.engine;
                             let catalog = s.schema_catalog.clone();
-                            let tbl_names: Vec<String> =
-                                objs.iter().map(|o| o.name.clone()).collect();
-                            let schema = s.current_schema.clone();
+                            let tbl_names = relation_table_names(&objs);
+                            let schema_for_cols = schema.clone();
                             tokio_rt().spawn(async move {
-                                let cols =
-                                    fetch_database_columns(&raw_conn, engine, &schema, &tbl_names)
-                                        .await;
-                                catalog.set_all_columns(cols);
+                                let cols = fetch_database_columns(
+                                    &raw_conn,
+                                    engine,
+                                    &schema_for_cols,
+                                    &tbl_names,
+                                )
+                                .await;
+                                catalog.set_schema_columns(&schema_for_cols, cols);
                             });
-
-                            s.objects = objs;
-                            s.status = tf(
-                                Msg::ObjectsCount,
-                                &[("count", &s.objects.len().to_string())],
-                            );
+                            s.replace_schema_objects(&schema, objs);
+                            s.search_matches.remove(&schema);
+                            s.status = tf(Msg::ObjectsCount, &[("count", &count.to_string())]);
                         }
                         Err(e) => s.status = tf(Msg::ErrorWithMsg, &[("error", &e.to_string())]),
                     }
@@ -1366,20 +1694,191 @@ impl AceApp {
         .detach();
     }
 
-    pub(crate) fn select_table(
+    /// Debounced cross-schema metadata search so collapsed schemas are searchable.
+    pub(crate) fn schedule_schema_search(
         &mut self,
+        tab_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session_by_tab_mut(tab_id) else {
+            return;
+        };
+        if !session.uses_schema_browser() {
+            return;
+        }
+        let query = session.object_filter.read(cx).value().trim().to_string();
+        session.search_seq = session.search_seq.wrapping_add(1);
+        let seq = session.search_seq;
+        session.search_query = query.clone();
+        if query.is_empty() {
+            session.search_matches.clear();
+            return;
+        }
+        let raw_conn = session.raw_conn.clone();
+        let expected_conn_id = session.conn.id();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = tokio_rt()
+                .spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    raw_conn.search_objects(&query).await
+                })
+                .await
+                .unwrap_or_else(|e| Err(ace_core::AceError::Query(e.to_string())));
+
+            this.update_in(cx, |this, _window, cx| {
+                if let Some(s) = this.session_by_tab_mut(tab_id) {
+                    if s.conn.id() != expected_conn_id || s.search_seq != seq {
+                        return;
+                    }
+                    if let Ok(rows) = res {
+                        let mut grouped: HashMap<String, Vec<ace_driver::meta::DatabaseObject>> =
+                            HashMap::new();
+                        for (schema, obj) in rows {
+                            grouped.entry(schema).or_default().push(obj);
+                        }
+                        s.search_matches = grouped;
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Select a sidebar object identified by schema, name and kind.
+    pub(crate) fn select_sidebar_object(
+        &mut self,
+        schema: String,
         table: String,
+        kind: ObjectKind,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let tab_id = self.active_tab().id;
-        self.select_table_in(tab_id, table, window, cx);
+        if let Some(session) = self.session_by_tab_mut(tab_id) {
+            if session.uses_schema_browser() {
+                session.current_schema = schema.clone();
+                if let Some(objs) = session.schema_objects.get(&schema).cloned() {
+                    session.objects = objs;
+                }
+            }
+        }
+        self.select_table_kind_in(tab_id, table, Some(kind), window, cx);
     }
 
-    pub(crate) fn select_table_in(
+    pub(crate) fn toggle_sidebar_group(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(session) = self.active_tab_mut().session.as_mut() else {
+            return;
+        };
+        if !session.collapsed_sidebar_groups.remove(&key) {
+            session.collapsed_sidebar_groups.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_schema_expanded(
+        &mut self,
+        schema: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_id = self.active_tab().id;
+        let Some(session) = self.session_by_tab_mut(tab_id) else {
+            return;
+        };
+        if session.expanded_schemas.contains(&schema) {
+            session.expanded_schemas.remove(&schema);
+            cx.notify();
+            return;
+        }
+        self.expand_schema_in(tab_id, schema, window, cx);
+    }
+
+    pub(crate) fn expand_schema_in(
+        &mut self,
+        tab_id: Uuid,
+        schema: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session_by_tab_mut(tab_id) else {
+            return;
+        };
+        session.expanded_schemas.insert(schema.clone());
+        if session.schema_objects.contains_key(&schema) {
+            cx.notify();
+            return;
+        }
+        let conn = session.conn.clone();
+        let expected_conn_id = conn.id();
+        let seq_entry = session.schema_load_seqs.entry(schema.clone()).or_insert(0);
+        *seq_entry = seq_entry.wrapping_add(1);
+        let req_seq = *seq_entry;
+        session.loading.begin(
+            LoadingScope::Objects,
+            tf(Msg::LoadingSchema, &[("name", &schema)]),
+        );
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let schema_bg = schema.clone();
+            let res = tokio_rt()
+                .spawn(async move { conn.list_objects(&schema_bg).await })
+                .await
+                .unwrap_or_else(|e| Err(ace_core::AceError::Query(e.to_string())));
+            this.update_in(cx, |this, _window, cx| {
+                if let Some(s) = this.session_by_tab_mut(tab_id) {
+                    s.loading.end(LoadingScope::Objects);
+                    if s.conn.id() != expected_conn_id
+                        || s.schema_load_seqs.get(&schema).copied() != Some(req_seq)
+                    {
+                        cx.notify();
+                        return;
+                    }
+                    match res {
+                        Ok(objs) => {
+                            let count = objs.len();
+                            // Expanding a schema folder only caches its objects for completion;
+                            // it must NOT switch `current_schema` or clear other schemas' columns.
+                            s.schema_catalog.set_schema_tables(&schema, &objs);
+                            let raw_conn = s.raw_conn.clone();
+                            let engine = s.info.engine;
+                            let catalog = s.schema_catalog.clone();
+                            let tbl_names = relation_table_names(&objs);
+                            let schema_for_cols = schema.clone();
+                            tokio_rt().spawn(async move {
+                                let cols = fetch_database_columns(
+                                    &raw_conn,
+                                    engine,
+                                    &schema_for_cols,
+                                    &tbl_names,
+                                )
+                                .await;
+                                catalog.set_schema_columns(&schema_for_cols, cols);
+                            });
+                            s.replace_schema_objects(&schema, objs);
+                            s.search_matches.remove(&schema);
+                            s.status = tf(Msg::ObjectsCount, &[("count", &count.to_string())]);
+                        }
+                        Err(e) => {
+                            s.expanded_schemas.remove(&schema);
+                            s.status = tf(Msg::ErrorWithMsg, &[("error", &e.to_string())]);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn select_table_kind_in(
         &mut self,
         tab_id: Uuid,
         table: String,
+        kind: Option<ObjectKind>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1392,7 +1891,28 @@ impl AceApp {
         };
         session.page_size = page_size;
         let conn = session.conn.clone();
+        let expected_conn_id = conn.id();
         let db = session.object_schema().to_string();
+
+        // Always bump request sequence and cancel any in-flight load before returning
+        // or spawning new work, so stale responses from a previous table can never
+        // overwrite a routine or newly selected object.
+        session.table_load_seq = session.table_load_seq.wrapping_add(1);
+        let seq = session.table_load_seq;
+        if let Some(prev) = session.active_cancel.take() {
+            prev.cancel();
+        }
+
+        session.selected_kind = match kind {
+            Some(k) => Some(k),
+            None if session.selected_table.as_deref() == Some(table.as_str())
+                && session.selected_kind.is_some() =>
+            {
+                session.selected_kind
+            }
+            None => session.infer_object_kind(&db, &table),
+        };
+        let expected_kind = session.selected_kind;
         session.selected_table = Some(table.clone());
         session.table_meta = None;
         session.triggers.clear();
@@ -1407,8 +1927,50 @@ impl AceApp {
         session.selected_index_row = None;
         session.selected_relation_row = None;
         session.selected_trigger_row = None;
-        session.table_load_seq = session.table_load_seq.wrapping_add(1);
-        let seq = session.table_load_seq;
+        session.content_columns.clear();
+        session.content_raw = None;
+
+        // Functions/procedures (and other non-browsable kinds) clear all detail panes and stop.
+        if !session.can_perform(&db, &table, expected_kind, ObjectAction::BrowseData) {
+            let comment_in = session.table_comment_input.clone();
+            session.content_table.update(cx, |t, cx| {
+                t.clear_selection(cx);
+                t.delegate_mut().clear();
+                t.refresh(cx);
+            });
+            session.structure_table.update(cx, |t, cx| {
+                t.clear_selection(cx);
+                t.delegate_mut().clear();
+                t.refresh(cx);
+            });
+            session.index_table.update(cx, |t, cx| {
+                t.clear_selection(cx);
+                t.delegate_mut().clear();
+                t.refresh(cx);
+            });
+            session.relation_table.update(cx, |t, cx| {
+                t.clear_selection(cx);
+                t.delegate_mut().clear();
+                t.refresh(cx);
+            });
+            session.trigger_table.update(cx, |t, cx| {
+                t.clear_selection(cx);
+                t.delegate_mut().clear();
+                t.refresh(cx);
+            });
+            set_input_val(&comment_in, "", window, cx);
+            if session.is_selected_routine() {
+                session.status = tf(
+                    Msg::RoutineBrowseOnly,
+                    &[("schema", &db), ("name", &table)],
+                );
+            } else {
+                session.status = t_str(Msg::UnsupportedObjectOperation).to_string();
+            }
+            cx.notify();
+            return;
+        }
+
         let cancel = CancelToken::new();
         session.active_cancel = Some(cancel.child());
         session.loading.begin(
@@ -1427,6 +1989,8 @@ impl AceApp {
         let tbl_b = table.clone();
         let conn_a = conn.clone();
         let db_a = db.clone();
+        let expected_table = table.clone();
+        let expected_schema = db.clone();
         let metadata_table = table.clone();
         let metadata_schema = db.clone();
 
@@ -1441,11 +2005,16 @@ impl AceApp {
             this.update_in(cx, |this, window, cx| {
                 if let Some(s) = this.session_by_tab_mut(tab_id) {
                     s.loading.end(LoadingScope::Content);
-                    s.active_cancel = None;
-                    if s.table_load_seq != seq {
+                    if s.conn.id() != expected_conn_id
+                        || s.table_load_seq != seq
+                        || s.object_schema() != expected_schema
+                        || s.selected_table.as_deref() != Some(expected_table.as_str())
+                        || s.selected_kind != expected_kind
+                    {
                         cx.notify();
                         return;
                     }
+                    s.active_cancel = None;
                     match content_res {
                         Ok(page) => {
                             s.content_columns = page.columns.clone();
@@ -1492,8 +2061,11 @@ impl AceApp {
             this.update_in(cx, |this, window, cx| {
                 if let Some(s) = this.session_by_tab_mut(tab_id) {
                     s.loading.end(LoadingScope::Structure);
-                    if s.selected_table.as_deref() == Some(metadata_table.as_str())
+                    if s.conn.id() == expected_conn_id
+                        && s.table_load_seq == seq
+                        && s.selected_table.as_deref() == Some(metadata_table.as_str())
                         && s.object_schema() == metadata_schema
+                        && s.selected_kind == expected_kind
                     {
                         if let Ok((meta, triggers)) = struct_res {
                             apply_structure_to_session(s, meta, triggers, window, cx);
@@ -1508,13 +2080,14 @@ impl AceApp {
     }
 
     pub(crate) fn reload_selected_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tbl = self
+        let tab_id = self.active_tab().id;
+        let sel = self
             .active_tab()
             .session
             .as_ref()
-            .and_then(|s| s.selected_table.clone());
-        if let Some(table) = tbl {
-            self.select_table(table, window, cx);
+            .and_then(|s| s.selected_table.clone().map(|t| (t, s.selected_kind)));
+        if let Some((table, kind)) = sel {
+            self.select_table_kind_in(tab_id, table, kind, window, cx);
         }
     }
 
@@ -1576,14 +2149,27 @@ impl AceApp {
         self.set_session_status(t_str(Msg::TableNameCopied), cx);
     }
 
-    pub(crate) fn open_table_in_new_window(&mut self, table: String, cx: &mut Context<Self>) {
+    pub(crate) fn open_table_in_new_window(
+        &mut self,
+        schema: String,
+        table: String,
+        kind: Option<ObjectKind>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.active_tab().session.as_ref() else {
             return;
+        };
+        let selected_schema = if schema.is_empty() {
+            None
+        } else {
+            Some(schema)
         };
         let snapshot = snapshot_for_duplicate(
             &session.info,
             &session.current_db,
+            selected_schema,
             Some(table),
+            kind,
             MainViewTab::Content,
             String::new(),
         );
@@ -1653,9 +2239,14 @@ pub(crate) fn apply_structure_to_session(
     let comment_in = session.table_comment_input.clone();
     set_input_val(&comment_in, comment, window, cx);
     let col_hints: Vec<ColumnHint> = meta.columns.iter().map(ColumnHint::from).collect();
+    let schema_key = if meta.database.is_empty() {
+        session.object_schema().to_string()
+    } else {
+        meta.database.clone()
+    };
     session
         .schema_catalog
-        .set_table_columns(&meta.name, col_hints);
+        .set_table_columns(&schema_key, &meta.name, col_hints);
     session.table_meta = Some(meta);
     session.triggers = triggers;
 }

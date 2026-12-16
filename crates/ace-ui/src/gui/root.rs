@@ -752,10 +752,25 @@ impl AceApp {
             return;
         };
         let query_sql = session.query_editor.read(cx).value().to_string();
+        let selected_schema = {
+            let sch = session.object_schema();
+            if sch.is_empty() {
+                None
+            } else {
+                Some(sch.to_string())
+            }
+        };
+        let selected_kind = session
+            .selected_table
+            .as_deref()
+            .and_then(|t| session.resolved_object_kind(session.object_schema(), t))
+            .or(session.selected_kind);
         let snapshot = snapshot_for_duplicate(
             &session.info,
             &session.current_db,
+            selected_schema,
             session.selected_table.clone(),
+            selected_kind,
             session.main_tab,
             query_sql,
         );

@@ -43,9 +43,13 @@ pub struct SchemaSnapshot {
     pub current_db: String,
     pub current_schema: String,
     pub databases: Vec<String>,
+    pub schemas: Vec<String>,
     pub tables: Vec<(String, ObjectKind)>,
-    /// table_name -> columns
-    pub columns: HashMap<String, Vec<ColumnHint>>,
+    /// schema -> tables (Postgres/Kingbase multi-schema completion)
+    pub schema_tables: HashMap<String, Vec<(String, ObjectKind)>>,
+    /// (schema, table_name) -> columns (isolated per schema so identically named
+    /// tables in different schemas never overwrite one another)
+    pub columns: HashMap<(String, String), Vec<ColumnHint>>,
 }
 
 #[derive(Clone, Default)]
@@ -62,6 +66,29 @@ impl SchemaCatalog {
         self.inner.write().databases = databases;
     }
 
+    pub fn set_schemas(&self, schemas: Vec<String>) {
+        self.inner.write().schemas = schemas;
+    }
+
+    /// Update the cached object list for a single schema without changing `current_schema`.
+    /// Used when expanding a schema folder in the sidebar or refreshing a non-active schema.
+    pub fn set_schema_tables(&self, schema: &str, objects: &[DatabaseObject]) {
+        let mut g = self.inner.write();
+        let list: Vec<(String, ObjectKind)> =
+            objects.iter().map(|o| (o.name.clone(), o.kind)).collect();
+        g.schema_tables.insert(schema.to_string(), list.clone());
+        if g.current_schema == schema {
+            g.tables = list;
+        }
+    }
+
+    /// Switch the active schema for unqualified completions without wiping cached schemas/columns.
+    pub fn set_active_schema(&self, schema: &str) {
+        let mut g = self.inner.write();
+        g.current_schema = schema.to_string();
+        g.tables = g.schema_tables.get(schema).cloned().unwrap_or_default();
+    }
+
     pub fn set_objects(
         &self,
         current_db: String,
@@ -69,20 +96,45 @@ impl SchemaCatalog {
         objects: &[DatabaseObject],
     ) {
         let mut g = self.inner.write();
-        if g.current_db != current_db || g.current_schema != current_schema {
+        if g.current_db != current_db {
             g.columns.clear();
+            g.schema_tables.clear();
         }
         g.current_db = current_db;
-        g.current_schema = current_schema;
-        g.tables = objects.iter().map(|o| (o.name.clone(), o.kind)).collect();
+        g.current_schema = current_schema.clone();
+        let list: Vec<(String, ObjectKind)> =
+            objects.iter().map(|o| (o.name.clone(), o.kind)).collect();
+        g.tables = list.clone();
+        if !current_schema.is_empty() {
+            g.schema_tables.insert(current_schema, list);
+        }
     }
 
-    pub fn set_all_columns(&self, columns: HashMap<String, Vec<ColumnHint>>) {
-        self.inner.write().columns = columns;
+    /// Replace all cached columns for `schema` only, leaving other schemas untouched.
+    pub fn set_schema_columns(&self, schema: &str, columns: HashMap<String, Vec<ColumnHint>>) {
+        let mut g = self.inner.write();
+        g.columns.retain(|(s, _), _| s != schema);
+        for (tbl, cols) in columns {
+            g.columns.insert((schema.to_string(), tbl), cols);
+        }
     }
 
-    pub fn set_table_columns(&self, table: &str, cols: Vec<ColumnHint>) {
-        self.inner.write().columns.insert(table.to_string(), cols);
+    pub fn set_table_columns(&self, schema: &str, table: &str, cols: Vec<ColumnHint>) {
+        self.inner
+            .write()
+            .columns
+            .insert((schema.to_string(), table.to_string()), cols);
+    }
+
+    /// Drop caches for deleted schemas and invalidate stale columns for unrefreshed schemas.
+    pub fn retain_schemas(&self, valid_schemas: &[String], keep_schemas: &HashSet<String>) {
+        let valid: HashSet<&str> = valid_schemas.iter().map(|s| s.as_str()).collect();
+        let mut g = self.inner.write();
+        g.schemas = valid_schemas.to_vec();
+        g.schema_tables
+            .retain(|s, _| valid.contains(s.as_str()) && keep_schemas.contains(s));
+        g.columns
+            .retain(|(s, _), _| valid.contains(s.as_str()) && keep_schemas.contains(s));
     }
 
     pub fn snapshot(&self) -> SchemaSnapshot {
@@ -255,35 +307,100 @@ fn detect_clause_context(sql: &str, frag_start: usize) -> SqlClauseContext {
     }
 }
 
+fn columns_for_table<'a>(
+    schema: &'a SchemaSnapshot,
+    sch: &str,
+    tbl: &str,
+) -> Option<&'a [ColumnHint]> {
+    if let Some(cols) = schema.columns.get(&(sch.to_string(), tbl.to_string())) {
+        return Some(cols.as_slice());
+    }
+    schema
+        .columns
+        .iter()
+        .find(|((s, t), _)| s.eq_ignore_ascii_case(sch) && t.eq_ignore_ascii_case(tbl))
+        .map(|(_, cols)| cols.as_slice())
+}
+
+fn resolve_known_table(
+    schema: &SchemaSnapshot,
+    explicit_schema: Option<&str>,
+    table_name: &str,
+) -> Option<(String, String)> {
+    let tbl_lower = table_name.to_lowercase();
+    if let Some(sch) = explicit_schema {
+        if let Some((real_sch, list)) = schema
+            .schema_tables
+            .iter()
+            .find(|(s, _)| s.eq_ignore_ascii_case(sch))
+        {
+            if let Some((real_tbl, _)) = list.iter().find(|(t, _)| t.to_lowercase() == tbl_lower) {
+                return Some((real_sch.clone(), real_tbl.clone()));
+            }
+        }
+        if let Some(((real_sch, real_tbl), _)) = schema
+            .columns
+            .iter()
+            .find(|((s, t), _)| s.eq_ignore_ascii_case(sch) && t.to_lowercase() == tbl_lower)
+        {
+            return Some((real_sch.clone(), real_tbl.clone()));
+        }
+        if schema.current_schema.eq_ignore_ascii_case(sch) {
+            if let Some((real_tbl, _)) = schema
+                .tables
+                .iter()
+                .find(|(t, _)| t.to_lowercase() == tbl_lower)
+            {
+                return Some((schema.current_schema.clone(), real_tbl.clone()));
+            }
+        }
+        return None;
+    }
+
+    if let Some((real_tbl, _)) = schema
+        .tables
+        .iter()
+        .find(|(t, _)| t.to_lowercase() == tbl_lower)
+    {
+        return Some((schema.current_schema.clone(), real_tbl.clone()));
+    }
+    if let Some(((real_sch, real_tbl), _)) = schema.columns.iter().find(|((s, t), _)| {
+        s.eq_ignore_ascii_case(&schema.current_schema) && t.to_lowercase() == tbl_lower
+    }) {
+        return Some((real_sch.clone(), real_tbl.clone()));
+    }
+    None
+}
+
 /// Parse table names and aliases referenced in the current statement:
-/// `FROM users u`, `FROM `users` AS u`, `JOIN orders o`, `UPDATE users`, `INTO users`.
+/// `FROM users u`, `FROM business.users AS u`, `JOIN orders o`, `UPDATE users`, `INTO users`.
 fn extract_referenced_tables(
     stmt: &str,
-    known_tables: &[(String, ObjectKind)],
-) -> (Vec<String>, HashMap<String, String>) {
-    let known_lower: HashMap<String, String> = known_tables
-        .iter()
-        .map(|(n, _)| (n.to_lowercase(), n.clone()))
-        .collect();
-
+    schema: &SchemaSnapshot,
+) -> (Vec<(String, String)>, HashMap<String, (String, String)>) {
     let raw_tokens = split_sql_ident_tokens(stmt);
-    let mut tables = Vec::new();
-    let mut aliases = HashMap::new();
+    let mut tables: Vec<(String, String)> = Vec::new();
+    let mut aliases: HashMap<String, (String, String)> = HashMap::new();
     let mut i = 0;
 
     while i < raw_tokens.len() {
         let up = raw_tokens[i].to_ascii_uppercase();
         if matches!(up.as_str(), "FROM" | "JOIN" | "UPDATE" | "INTO") {
             if let Some(tbl_tok) = raw_tokens.get(i + 1) {
-                let clean = tbl_tok
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(tbl_tok)
-                    .trim_matches('`')
-                    .trim_matches('"');
-                if let Some(real_table) = known_lower.get(&clean.to_lowercase()) {
-                    if !tables.contains(real_table) {
-                        tables.push(real_table.clone());
+                let parts: Vec<&str> = tbl_tok
+                    .split('.')
+                    .map(|p| p.trim_matches('`').trim_matches('"'))
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                let (explicit_schema, tbl_clean) = match parts.as_slice() {
+                    [sch, tbl] => (Some(*sch), *tbl),
+                    [.., sch, tbl] => (Some(*sch), *tbl),
+                    [tbl] => (None, *tbl),
+                    [] => (None, ""),
+                };
+                if let Some(target) = resolve_known_table(schema, explicit_schema, tbl_clean) {
+                    if !tables.contains(&target) {
+                        tables.push(target.clone());
                     }
                     // Check optional `[AS] <alias>`
                     if let Some(next_tok) = raw_tokens.get(i + 2) {
@@ -292,7 +409,7 @@ fn extract_referenced_tables(
                             if let Some(al) = raw_tokens.get(i + 3) {
                                 let al_clean = al.trim_matches('`').trim_matches('"');
                                 if !is_clause_keyword(&al_clean.to_ascii_uppercase()) {
-                                    aliases.insert(al_clean.to_lowercase(), real_table.clone());
+                                    aliases.insert(al_clean.to_lowercase(), target.clone());
                                 }
                             }
                         } else if !is_clause_keyword(&next_up)
@@ -303,7 +420,7 @@ fn extract_referenced_tables(
                                 .unwrap_or(false)
                         {
                             let al_clean = next_tok.trim_matches('`').trim_matches('"');
-                            aliases.insert(al_clean.to_lowercase(), real_table.clone());
+                            aliases.insert(al_clean.to_lowercase(), target.clone());
                         }
                     }
                 }
@@ -317,6 +434,16 @@ fn extract_referenced_tables(
 
 fn qualifies_object_namespace(schema: &SchemaSnapshot, qual: &str) -> bool {
     if !schema.current_schema.is_empty() && schema.current_schema.eq_ignore_ascii_case(qual) {
+        return true;
+    }
+    if schema
+        .schemas
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(qual))
+    {
+        return true;
+    }
+    if schema.schema_tables.keys().any(|s| s.eq_ignore_ascii_case(qual)) {
         return true;
     }
     // MySQL/MariaDB: schema and database are the same namespace.
@@ -340,7 +467,7 @@ fn compute_completions(
 ) -> Vec<CompletionItem> {
     let frag_lower = fragment.to_lowercase();
     let current_stmt = ace_sql::statement_at_cursor(full_sql, offset).unwrap_or_default();
-    let (ref_tables, aliases) = extract_referenced_tables(&current_stmt, &schema.tables);
+    let (ref_tables, aliases) = extract_referenced_tables(&current_stmt, schema);
 
     let mut out: Vec<CompletionItem> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -385,17 +512,26 @@ fn compute_completions(
     if let Some(qual) = qualifier {
         let qual_lower = qual.to_lowercase();
 
-        // Check alias first, then exact table name (case-insensitive)
-        let resolved_table = aliases.get(&qual_lower).cloned().or_else(|| {
-            schema
-                .tables
-                .iter()
-                .find(|(t, _)| t.to_lowercase() == qual_lower)
-                .map(|(t, _)| t.clone())
-        });
+        // Check alias first, then referenced table name, then current-schema table name
+        let resolved_table = aliases
+            .get(&qual_lower)
+            .cloned()
+            .or_else(|| {
+                ref_tables
+                    .iter()
+                    .find(|(_, t)| t.to_lowercase() == qual_lower)
+                    .cloned()
+            })
+            .or_else(|| {
+                schema
+                    .tables
+                    .iter()
+                    .find(|(t, _)| t.to_lowercase() == qual_lower)
+                    .map(|(t, _)| (schema.current_schema.clone(), t.clone()))
+            });
 
-        if let Some(tbl) = resolved_table {
-            if let Some(cols) = schema.columns.get(&tbl) {
+        if let Some((sch, tbl)) = resolved_table {
+            if let Some(cols) = columns_for_table(schema, &sch, &tbl) {
                 for c in cols {
                     let detail = format_col_detail(None, c);
                     push_item(
@@ -408,7 +544,20 @@ fn compute_completions(
                 }
             }
         } else if qualifies_object_namespace(schema, qual) {
-            for (tbl, kind) in &schema.tables {
+            let tables: &[(String, ObjectKind)] = schema
+                .schema_tables
+                .iter()
+                .find(|(s, _)| s.eq_ignore_ascii_case(qual))
+                .map(|(_, t)| t.as_slice())
+                .or_else(|| {
+                    if schema.current_schema.eq_ignore_ascii_case(qual) {
+                        Some(schema.tables.as_slice())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(&[]);
+            for (tbl, kind) in tables {
                 let detail = object_kind_label(*kind).to_string();
                 push_item(
                     0,
@@ -436,10 +585,10 @@ fn compute_completions(
     };
 
     // Columns of tables referenced in current query
-    let mut ref_set: HashSet<&str> = HashSet::new();
-    for tbl in &ref_tables {
-        ref_set.insert(tbl.as_str());
-        if let Some(cols) = schema.columns.get(tbl) {
+    let mut ref_set: HashSet<(&str, &str)> = HashSet::new();
+    for (sch, tbl) in &ref_tables {
+        ref_set.insert((sch.as_str(), tbl.as_str()));
+        if let Some(cols) = columns_for_table(schema, sch, tbl) {
             for c in cols {
                 let detail = format_col_detail(Some(tbl), c);
                 push_item(
@@ -454,7 +603,7 @@ fn compute_completions(
     }
 
     // Aliases defined in current query
-    for (al, tbl) in &aliases {
+    for (al, (_, tbl)) in &aliases {
         push_item(
             t_ref_col,
             al.clone(),
@@ -476,13 +625,16 @@ fn compute_completions(
         );
     }
 
-    // Columns of all other tables (when not exclusively in TablesFirst / DatabasesFirst)
+    // Columns of all other tables in the active schema (when not exclusively in TablesFirst / DatabasesFirst)
     if !matches!(
         clause,
         SqlClauseContext::TablesFirst | SqlClauseContext::DatabasesFirst
     ) {
-        for (tbl, cols) in &schema.columns {
-            if ref_set.contains(tbl.as_str()) {
+        for ((sch, tbl), cols) in &schema.columns {
+            if !sch.eq_ignore_ascii_case(&schema.current_schema) {
+                continue;
+            }
+            if ref_set.contains(&(sch.as_str(), tbl.as_str())) {
                 continue;
             }
             for c in cols {
@@ -518,6 +670,25 @@ fn compute_completions(
             t_db,
             schema.current_schema.clone(),
             schema.current_schema.clone(),
+            CompletionItemKind::MODULE,
+            t_str(Msg::CompletionSchema).to_string(),
+        );
+    }
+    for sch in &schema.schemas {
+        if sch.eq_ignore_ascii_case(&schema.current_schema) {
+            continue;
+        }
+        if schema
+            .databases
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(sch))
+        {
+            continue;
+        }
+        push_item(
+            t_db,
+            sch.clone(),
+            sch.clone(),
             CompletionItemKind::MODULE,
             t_str(Msg::CompletionSchema).to_string(),
         );
@@ -567,7 +738,7 @@ fn format_col_detail(table: Option<&str>, c: &ColumnHint) -> String {
 fn object_kind_label(kind: ObjectKind) -> &'static str {
     t_str(match kind {
         ObjectKind::Table => Msg::CompletionTable,
-        ObjectKind::View => Msg::CompletionView,
+        ObjectKind::View | ObjectKind::MaterializedView => Msg::CompletionView,
         ObjectKind::Procedure => Msg::CompletionProcedure,
         ObjectKind::Function => Msg::CompletionFunction,
         ObjectKind::Trigger => Msg::CompletionTrigger,
@@ -744,7 +915,7 @@ mod tests {
     fn sample_schema() -> SchemaSnapshot {
         let mut cols = HashMap::new();
         cols.insert(
-            "users".into(),
+            ("shop".into(), "users".into()),
             vec![
                 ColumnHint {
                     name: "id".into(),
@@ -767,7 +938,7 @@ mod tests {
             ],
         );
         cols.insert(
-            "orders".into(),
+            ("shop".into(), "orders".into()),
             vec![
                 ColumnHint {
                     name: "id".into(),
@@ -793,10 +964,12 @@ mod tests {
             current_db: "shop".into(),
             current_schema: "shop".into(),
             databases: vec!["shop".into(), "analytics".into()],
+            schemas: Vec::new(),
             tables: vec![
                 ("users".into(), ObjectKind::Table),
                 ("orders".into(), ObjectKind::Table),
             ],
+            schema_tables: Default::default(),
             columns: cols,
         }
     }
@@ -903,5 +1076,122 @@ mod tests {
             "datname should not list schema tables: {:?}",
             items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn isolates_columns_for_identically_named_tables_across_schemas() {
+        let catalog = SchemaCatalog::new();
+        let make_tbl = |name: &str| DatabaseObject {
+            name: name.into(),
+            kind: ObjectKind::Table,
+            engine: None,
+            rows_estimate: None,
+            data_length: None,
+            comment: None,
+            pinned: false,
+        };
+        catalog.set_schemas(vec!["public".into(), "business".into()]);
+        catalog.set_objects("appdb".into(), "public".into(), &[make_tbl("users")]);
+        catalog.set_schema_columns(
+            "public",
+            HashMap::from([(
+                "users".into(),
+                vec![
+                    ColumnHint {
+                        name: "id".into(),
+                        data_type: "bigint".into(),
+                        primary_key: true,
+                        nullable: false,
+                    },
+                    ColumnHint {
+                        name: "email".into(),
+                        data_type: "text".into(),
+                        primary_key: false,
+                        nullable: true,
+                    },
+                ],
+            )]),
+        );
+
+        // Expanding `business` must NOT change current_schema or overwrite `public.users` columns.
+        catalog.set_schema_tables("business", &[make_tbl("users")]);
+        catalog.set_schema_columns(
+            "business",
+            HashMap::from([(
+                "users".into(),
+                vec![
+                    ColumnHint {
+                        name: "id".into(),
+                        data_type: "bigint".into(),
+                        primary_key: true,
+                        nullable: false,
+                    },
+                    ColumnHint {
+                        name: "company_id".into(),
+                        data_type: "bigint".into(),
+                        primary_key: false,
+                        nullable: false,
+                    },
+                ],
+            )]),
+        );
+
+        let snap = catalog.snapshot();
+        assert_eq!(snap.current_schema, "public");
+
+        // Unqualified `users` resolves to public.users
+        let sql = "SELECT u. FROM users u";
+        let offset = 9;
+        let (fs, qual, frag) = extract_token_context(sql, offset);
+        let pub_items = compute_completions(
+            sql,
+            offset,
+            fs,
+            qual.as_deref(),
+            &frag,
+            lsp_types::Range::default(),
+            &snap,
+        );
+        let pub_labels: Vec<_> = pub_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(pub_labels.contains(&"email"), "{pub_labels:?}");
+        assert!(!pub_labels.contains(&"company_id"), "{pub_labels:?}");
+
+        // Qualified `business.users` resolves to business.users
+        let sql = "SELECT u. FROM business.users u";
+        let offset = 9;
+        let (fs, qual, frag) = extract_token_context(sql, offset);
+        let biz_items = compute_completions(
+            sql,
+            offset,
+            fs,
+            qual.as_deref(),
+            &frag,
+            lsp_types::Range::default(),
+            &snap,
+        );
+        let biz_labels: Vec<_> = biz_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(biz_labels.contains(&"company_id"), "{biz_labels:?}");
+        assert!(!biz_labels.contains(&"email"), "{biz_labels:?}");
+
+        // Retaining only `public` prunes `business` tables & columns.
+        let keep = HashSet::from(["public".to_string()]);
+        catalog.retain_schemas(&["public".to_string()], &keep);
+        let pruned = catalog.snapshot();
+        assert!(!pruned.schema_tables.contains_key("business"));
+        assert!(!pruned.columns.contains_key(&("business".into(), "users".into())));
+        assert!(pruned.columns.contains_key(&("public".into(), "users".into())));
+
+        // Switching active schema to an unloaded schema clears stale unqualified tables
+        catalog.set_active_schema("unloaded");
+        let unloaded = catalog.snapshot();
+        assert_eq!(unloaded.current_schema, "unloaded");
+        assert!(unloaded.tables.is_empty());
+
+        // Switching back to `public` restores `public` tables
+        catalog.set_active_schema("public");
+        let restored = catalog.snapshot();
+        assert_eq!(restored.current_schema, "public");
+        assert_eq!(restored.tables.len(), 1);
+        assert_eq!(restored.tables[0].0, "users");
     }
 }
