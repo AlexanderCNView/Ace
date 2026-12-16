@@ -1,5 +1,3 @@
-// Created by Claude on 2026-12-14
-
 use crate::Commit;
 use ace_core::AceError;
 use std::fmt;

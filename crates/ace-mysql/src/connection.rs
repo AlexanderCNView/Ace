@@ -231,14 +231,13 @@ async fn cancellable_mysql<T>(
                 sibling = Conn::new(opts) => sibling,
             };
             if let Ok(mut sibling) = sibling {
-                // 两个操作都结束后才归还原连接，避免中断后续查询。
-                let (result, interrupted) = tokio::join!(
+                // 两个操作都结束后才归还原连接，避免中断后续查询；
+                // 以原查询的实际结果为准，避免已成功提交的操作被误报为取消。
+                let (result, _) = tokio::join!(
                     &mut work,
                     sibling.query_drop(format!("KILL QUERY {connection_id}")),
                 );
-                if interrupted.is_ok() {
-                    return Err(AceError::Cancelled);
-                }
+                let _ = sibling.disconnect().await;
                 result
             } else {
                 work.await
@@ -781,7 +780,9 @@ async fn check_mysql_sync_table(
     statement: &BoundStatement,
     grants: &[String],
 ) -> AceResult<()> {
-    if !can_inspect_triggers(grants, &statement.namespace, &statement.table) {
+    let can_inspect = can_inspect_triggers(grants, &statement.namespace, &statement.table)
+        || has_trigger_privilege_in_schema(conn, &statement.namespace, &statement.table).await?;
+    if !can_inspect {
         return Err(AceError::NotSupported(format!(
             "Cannot verify target triggers for {}.{} with the current privileges",
             statement.namespace, statement.table
@@ -820,11 +821,112 @@ async fn check_mysql_sync_event(
     Ok(())
 }
 
+async fn has_trigger_privilege_in_schema(
+    conn: &mut Conn,
+    namespace: &str,
+    table: &str,
+) -> AceResult<bool> {
+    let found: Option<i64> = conn
+        .exec_first(
+            "SELECT 1 FROM information_schema.USER_PRIVILEGES \
+             WHERE PRIVILEGE_TYPE = 'TRIGGER' \
+             UNION ALL \
+             SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES \
+             WHERE PRIVILEGE_TYPE = 'TRIGGER' AND ? LIKE TABLE_SCHEMA ESCAPE '\\\\' \
+             UNION ALL \
+             SELECT 1 FROM information_schema.TABLE_PRIVILEGES \
+             WHERE PRIVILEGE_TYPE = 'TRIGGER' AND TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+             LIMIT 1",
+            (namespace, namespace, table),
+        )
+        .await
+        .map_err(mysql_query_error)?;
+    Ok(found.is_some())
+}
+
+fn parse_mysql_ident_token(input: &str) -> Option<(String, &str)> {
+    if let Some(rest) = input.strip_prefix('*') {
+        return Some(("*".to_owned(), rest));
+    }
+    if let Some(rest) = input.strip_prefix('`') {
+        let mut out = String::new();
+        let mut chars = rest.char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '`' {
+                if let Some(&(_, '`')) = chars.peek() {
+                    chars.next();
+                    out.push('`');
+                } else {
+                    return Some((out, &rest[idx + 1..]));
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return None;
+    }
+    let end = input
+        .find(|c: char| c == '.' || c.is_whitespace())
+        .unwrap_or(input.len());
+    if end == 0 {
+        return None;
+    }
+    Some((input[..end].to_owned(), &input[end..]))
+}
+
+/// 匹配 MySQL `SHOW GRANTS` 数据库级模式（支持 `\_` / `\%` 转义与 LIKE 通配符）。
+fn mysql_schema_pattern_matches(pattern: &str, namespace: &str) -> bool {
+    enum Token {
+        Literal(char),
+        AnyOne,
+        AnyMany,
+    }
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    tokens.push(Token::Literal(escaped));
+                } else {
+                    tokens.push(Token::Literal('\\'));
+                }
+            }
+            '_' => tokens.push(Token::AnyOne),
+            '%' => tokens.push(Token::AnyMany),
+            other => tokens.push(Token::Literal(other)),
+        }
+    }
+    let target: Vec<char> = namespace.chars().collect();
+    let mut dp = vec![false; target.len() + 1];
+    dp[0] = true;
+    for token in tokens {
+        let mut next = vec![false; target.len() + 1];
+        match token {
+            Token::AnyMany => {
+                let mut seen = false;
+                for i in 0..=target.len() {
+                    seen |= dp[i];
+                    next[i] = seen;
+                }
+            }
+            Token::AnyOne => {
+                next[1..=target.len()].copy_from_slice(&dp[..target.len()]);
+            }
+            Token::Literal(expected) => {
+                for i in 0..target.len() {
+                    if dp[i] && target[i] == expected {
+                        next[i + 1] = true;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[target.len()]
+}
+
 fn can_inspect_triggers(grants: &[String], namespace: &str, table: &str) -> bool {
-    let schema = MysqlDialect.quote_ident(namespace);
-    let table = MysqlDialect.qualified_name(Some(namespace), table);
-    let schema_scope = format!("{schema}.* ");
-    let table_scope = format!("{table} ");
     let mut permitted = false;
     for grant in grants {
         let Some((privileges, scope)) = grant.split_once(" ON ") else {
@@ -835,16 +937,33 @@ fn can_inspect_triggers(grants: &[String], namespace: &str, table: &str) -> bool
         };
         if !privileges
             .split(", ")
-            .any(|value| matches!(value, "TRIGGER" | "ALL PRIVILEGES"))
+            .any(|value| matches!(value, "TRIGGER" | "ALL PRIVILEGES" | "SUPER"))
         {
             continue;
         }
-        if scope.starts_with(&schema_scope) || scope.starts_with(&table_scope) {
+        let Some((grant_schema, rest)) = parse_mysql_ident_token(scope.trim_start()) else {
+            continue;
+        };
+        let Some(rest) = rest.strip_prefix('.') else {
+            continue;
+        };
+        let Some((grant_table, tail)) = parse_mysql_ident_token(rest) else {
+            continue;
+        };
+        if !tail.is_empty() && !tail.starts_with(' ') {
+            continue;
+        }
+        let matches_global = grant_schema == "*" && grant_table == "*";
+        let matches_schema = grant_table == "*"
+            && grant_schema != "*"
+            && (grant_schema == namespace || mysql_schema_pattern_matches(&grant_schema, namespace));
+        let matches_table = grant_schema == namespace && grant_table == table;
+        if matches_schema || matches_table {
             if verb == "REVOKE" {
                 return false;
             }
             permitted |= verb == "GRANT";
-        } else if scope.starts_with("*.* ") {
+        } else if matches_global {
             permitted |= verb == "GRANT";
         }
     }
@@ -890,5 +1009,27 @@ mod tests {
         assert_eq!(slot, Some(1));
         assert_eq!(restore_session(&mut slot, 2), Some(2));
         assert_eq!(slot, Some(1));
+    }
+
+    #[test]
+    fn can_inspect_triggers_handles_escaped_underscores_and_scopes() {
+        let escaped_schema = vec![
+            "GRANT TRIGGER ON `my\\_app\\_db`.* TO `sync`@`%`".to_owned(),
+        ];
+        assert!(can_inspect_triggers(&escaped_schema, "my_app_db", "orders"));
+        assert!(!can_inspect_triggers(&escaped_schema, "myXappXdb", "orders"));
+
+        let wildcard_schema = vec![
+            "GRANT ALL PRIVILEGES ON `tenant_%`.* TO `sync`@`%`".to_owned(),
+        ];
+        assert!(can_inspect_triggers(&wildcard_schema, "tenant_42", "orders"));
+        assert!(!can_inspect_triggers(&wildcard_schema, "other_42", "orders"));
+
+        let revoked = vec![
+            "GRANT ALL PRIVILEGES ON *.* TO `sync`@`%`".to_owned(),
+            "REVOKE TRIGGER ON `app_db`.`orders` FROM `sync`@`%`".to_owned(),
+        ];
+        assert!(!can_inspect_triggers(&revoked, "app_db", "orders"));
+        assert!(can_inspect_triggers(&revoked, "app_db", "users"));
     }
 }

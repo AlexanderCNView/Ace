@@ -147,7 +147,7 @@ fn check_export_cancel(cancel: &CancelToken) -> AceResult<()> {
 
 enum ExportOutput<W: Write> {
     Rows(W),
-    Csv(csv::Writer<W>),
+    Csv(Box<csv::Writer<W>>),
 }
 
 struct RowWriter<W: Write> {
@@ -180,7 +180,7 @@ impl<W: Write> RowWriter<W> {
                 let mut csv = csv::Writer::from_writer(output);
                 csv.write_record(columns.iter().map(|column| &column.name))
                     .map_err(|error| AceError::Io(error.to_string()))?;
-                ExportOutput::Csv(csv)
+                ExportOutput::Csv(Box::new(csv))
             }
             format => {
                 match format {

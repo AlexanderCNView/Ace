@@ -1,5 +1,3 @@
-// Created by reader on 2026-12-09
-
 use super::{column_definition, details, Details};
 use crate::structure::identifiers;
 use crate::Endpoint;

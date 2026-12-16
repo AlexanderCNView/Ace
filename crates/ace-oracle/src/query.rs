@@ -1,5 +1,3 @@
-// Created by worker on 2026-12-05
-
 use crate::query_error;
 use ace_core::{AceError, AceResult, Value};
 use ace_driver::{CancelToken, QueryResult, ResultColumn};
@@ -97,6 +95,7 @@ fn oracle_params(values: &[Value]) -> AceResult<Vec<Box<dyn ToDbValue>>> {
                     date.month() as u8,
                     date.day() as u8,
                 )),
+                Value::Time(time) => Box::new(time.format("%H:%M:%S%.f").to_string()),
                 Value::DateTime(date) => Box::new(OracleTimestamp::new_timestamp(
                     oracle_year(date.year())?,
                     date.month() as u8,
@@ -106,6 +105,7 @@ fn oracle_params(values: &[Value]) -> AceResult<Vec<Box<dyn ToDbValue>>> {
                     date.second() as u8,
                     date.nanosecond(),
                 )),
+                Value::Json(json) => Box::new(json.to_string()),
                 _ => return Err(AceError::Query("Unsupported Oracle bind value".into())),
             };
             Ok(param)
@@ -267,5 +267,16 @@ mod tests {
         );
         let decimal = "123456789012345678901234567890.12345678";
         assert_eq!(exact_number(decimal.into()), Value::String(decimal.into()));
+    }
+
+    #[test]
+    fn oracle_params_accepts_time_and_json_values() {
+        let time = chrono::NaiveTime::from_hms_opt(12, 34, 56).unwrap();
+        let values = [
+            Value::Null,
+            Value::Time(time),
+            Value::Json(serde_json::json!({"k": 1})),
+        ];
+        assert_eq!(oracle_params(&values).unwrap().len(), 3);
     }
 }

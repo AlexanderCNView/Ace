@@ -1,5 +1,3 @@
-// Created by worker on 2026-12-14
-
 use ace_core::{ConnectionInfo, EngineKind, Value};
 use ace_driver::CancelToken;
 use ace_sync::{Commit, Error, Mode, Note, Pair, Plan};

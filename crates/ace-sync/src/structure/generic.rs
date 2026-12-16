@@ -1,5 +1,3 @@
-// Created by Claude on 2026-12-14
-
 //! PostgreSQL 系与 SQLite 的结构读取：驱动元数据之外补齐外键、普通索引与复杂特性标记。
 
 use super::{identifiers, Definition, Key, Table};
@@ -214,11 +212,7 @@ async fn enrich_sqlite(
 
 pub(super) fn table(meta: TableMeta, dialect: &dyn Dialect, family: Family) -> Table {
     let sqlite = family == Family::Sqlite;
-    let create_sql = meta
-        .create_sql
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_uppercase();
+    let create_sql = meta.create_sql.as_deref().unwrap_or("");
     let special = meta
         .create_options
         .as_deref()
@@ -233,10 +227,10 @@ pub(super) fn table(meta: TableMeta, dialect: &dyn Dialect, family: Family) -> T
                 "COLLATE",
                 "CONFLICT",
                 "REFERENCES",
-                " AS ",
+                "AS",
             ]
             .iter()
-            .any(|keyword| create_sql.contains(keyword));
+            .any(|keyword| crate::engine::sqlite_ddl_has_keyword(create_sql, keyword));
     let primary_index = meta.indexes.iter().find(|index| index.primary);
     let primary: Vec<String> = match primary_index {
         Some(index) => index.columns.iter().map(|part| part.name.clone()).collect(),
@@ -248,7 +242,7 @@ pub(super) fn table(meta: TableMeta, dialect: &dyn Dialect, family: Family) -> T
             .collect(),
     };
     // SQLite 的 AUTOINCREMENT 只能写在列定义里。
-    let autoincrement = (sqlite && create_sql.contains("AUTOINCREMENT"))
+    let autoincrement = (sqlite && crate::engine::sqlite_ddl_has_keyword(create_sql, "AUTOINCREMENT"))
         .then(|| primary.first().filter(|_| primary.len() == 1))
         .flatten();
 

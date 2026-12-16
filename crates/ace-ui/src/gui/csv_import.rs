@@ -1,5 +1,3 @@
-// Created by Codex on 2026-12-08
-
 use crate::gui::ddl_form::SelectOption;
 use crate::gui::design::{tokens, CONTROL_SIZE};
 use crate::gui::modals::modal_shell;

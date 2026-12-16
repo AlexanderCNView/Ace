@@ -1,5 +1,3 @@
-// Created by Codex on 2026-12-05
-
 //! 同引擎两个库之间的单向结构与数据同步。连接对由同步任务独占。
 
 mod data;
@@ -207,6 +205,10 @@ impl Plan {
         self.pair.clone()
     }
 
+    pub fn into_pair(self) -> Pair {
+        self.pair
+    }
+
     pub fn pending(&self) -> bool {
         self.tables.iter().any(|table| table.pending(self.mode))
     }
@@ -292,6 +294,13 @@ impl Pair {
             target,
             target_identity,
         })
+    }
+
+    pub async fn close(&self) {
+        let _ = tokio::join!(
+            self.source.connection.close(),
+            self.target.connection.close()
+        );
     }
 
     pub async fn target_objects(&self) -> AceResult<Vec<ace_driver::DatabaseObject>> {

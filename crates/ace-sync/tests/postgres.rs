@@ -1,5 +1,3 @@
-// Created by Claude on 2026-12-14
-
 use ace_core::parse_connection_string;
 use ace_driver::CancelToken;
 use ace_sync::{Commit, Mode, Note, Pair};

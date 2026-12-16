@@ -1,5 +1,3 @@
-// Created by worker on 2026-12-05
-
 mod catalog;
 mod query;
 

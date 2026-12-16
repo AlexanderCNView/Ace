@@ -691,10 +691,7 @@ impl Connection for PostgresConnection {
             .map_err(|error| map_pg_error("Begin DDL transaction", error))?;
         for sql in statements {
             if let Err(error) = transaction.execute(sql.as_str(), &[]).await {
-                transaction
-                    .rollback()
-                    .await
-                    .map_err(|error| map_pg_error("Roll back DDL transaction", error))?;
+                let _ = transaction.rollback().await;
                 return Err(map_pg_error("Execute DDL", error));
             }
         }
@@ -852,6 +849,10 @@ impl PostgresBatchWriter {
             let step = async {
                 let text = text_params(&statement.params)?;
                 if !self.prepared.contains_key(&statement.sql) {
+                    const MAX_PREPARED_STATEMENTS: usize = 64;
+                    if self.prepared.len() >= MAX_PREPARED_STATEMENTS {
+                        self.prepared.clear();
+                    }
                     let ready = cancellable_pg(
                         client.cancel_token(),
                         client.prepare(&statement.sql),

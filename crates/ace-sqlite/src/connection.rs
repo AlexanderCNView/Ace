@@ -39,6 +39,22 @@ impl SqliteConnection {
             dialect: Arc::new(SqliteDialect),
         })
     }
+
+    async fn with_conn<T, F>(&self, op: F) -> AceResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&RuConnection) -> AceResult<T> + Send + 'static,
+    {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|e| AceError::Connection(e.to_string()))?;
+            op(&guard)
+        })
+        .await
+        .map_err(|e| AceError::Query(e.to_string()))?
+    }
 }
 
 fn sqlite_params(values: &[Value]) -> AceResult<Vec<SqliteValue>> {
@@ -46,6 +62,7 @@ fn sqlite_params(values: &[Value]) -> AceResult<Vec<SqliteValue>> {
         .iter()
         .map(|value| match value {
             Value::Null => Ok(SqliteValue::Null),
+            Value::Bool(flag) => Ok(SqliteValue::Integer(i64::from(*flag))),
             Value::String(text) => Ok(SqliteValue::Text(text.clone())),
             Value::Bytes(bytes) => Ok(SqliteValue::Blob(bytes.clone())),
             Value::I64(number) => Ok(SqliteValue::Integer(*number)),
@@ -53,6 +70,12 @@ fn sqlite_params(values: &[Value]) -> AceResult<Vec<SqliteValue>> {
                 .map(SqliteValue::Integer)
                 .map_err(|_| AceError::msg("Integer parameter is out of SQLite range")),
             Value::F64(number) if number.is_finite() => Ok(SqliteValue::Real(*number)),
+            Value::Date(date) => Ok(SqliteValue::Text(date.format("%Y-%m-%d").to_string())),
+            Value::Time(time) => Ok(SqliteValue::Text(time.format("%H:%M:%S%.f").to_string())),
+            Value::DateTime(dt) => Ok(SqliteValue::Text(
+                dt.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
+            )),
+            Value::Json(json) => Ok(SqliteValue::Text(json.to_string())),
             _ => Err(AceError::msg("Unsupported SQLite parameter")),
         })
         .collect()
@@ -179,20 +202,28 @@ fn apply_sqlite_statements(
     statements: &[BoundStatement],
     cancel: &CancelToken,
 ) -> Result<(), (Option<usize>, AceError)> {
-    for (index, statement) in statements.iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err((None, AceError::Cancelled));
+    let progress = cancel.child();
+    conn.progress_handler(1000, Some(move || progress.is_cancelled()));
+    let result = (|| {
+        for (index, statement) in statements.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err((None, AceError::Cancelled));
+            }
+            let affected = sqlite_params(&statement.params)
+                .and_then(|params| {
+                    conn.prepare_cached(&statement.sql)
+                        .and_then(|mut prepared| {
+                            prepared.execute(rusqlite::params_from_iter(params))
+                        })
+                        .map_err(|error| sqlite_query_error(error, cancel))
+                })
+                .map_err(|error| (Some(index), error))?;
+            require_one_affected_row(affected as u64).map_err(|error| (Some(index), error))?;
         }
-        let affected = sqlite_params(&statement.params)
-            .and_then(|params| {
-                conn.prepare_cached(&statement.sql)
-                    .and_then(|mut prepared| prepared.execute(rusqlite::params_from_iter(params)))
-                    .map_err(|error| sqlite_query_error(error, cancel))
-            })
-            .map_err(|error| (Some(index), error))?;
-        require_one_affected_row(affected as u64).map_err(|error| (Some(index), error))?;
-    }
-    Ok(())
+        Ok(())
+    })();
+    conn.progress_handler(0, None::<fn() -> bool>);
+    result
 }
 
 fn execute_sqlite(
@@ -393,12 +424,11 @@ impl Connection for SqliteConnection {
     }
 
     async fn ping(&self) -> AceResult<()> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AceError::Connection(e.to_string()))?;
-        conn.execute_batch("SELECT 1")
-            .map_err(|e| AceError::Connection(e.to_string()))
+        self.with_conn(|conn| {
+            conn.execute_batch("SELECT 1")
+                .map_err(|e| AceError::Connection(e.to_string()))
+        })
+        .await
     }
 
     async fn close(&self) -> AceResult<()> {
@@ -406,41 +436,40 @@ impl Connection for SqliteConnection {
     }
 
     async fn server_info(&self) -> AceResult<ServerInfo> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AceError::Connection(e.to_string()))?;
-        let version: String = conn
-            .query_row("SELECT sqlite_version()", [], |r| r.get(0))
-            .map_err(|e| AceError::Query(e.to_string()))?;
-        Ok(ServerInfo {
-            version,
-            version_comment: String::new(),
-            host: String::new(),
-            port: 0,
-            current_user: String::new(),
-            current_database: self.info.database.clone(),
-            charset: "UTF-8".into(),
-            engine_name: "SQLite".into(),
+        let current_database = self.info.database.clone();
+        self.with_conn(move |conn| {
+            let version: String = conn
+                .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+                .map_err(|e| AceError::Query(e.to_string()))?;
+            Ok(ServerInfo {
+                version,
+                version_comment: String::new(),
+                host: String::new(),
+                port: 0,
+                current_user: String::new(),
+                current_database,
+                charset: "UTF-8".into(),
+                engine_name: "SQLite".into(),
+            })
         })
+        .await
     }
 
     async fn list_databases(&self) -> AceResult<Vec<String>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AceError::Connection(e.to_string()))?;
-        let mut stmt = conn
-            .prepare("PRAGMA database_list")
-            .map_err(|e| AceError::Query(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(1))
-            .map_err(|e| AceError::Query(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| AceError::Query(e.to_string()))?);
-        }
-        Ok(out)
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("PRAGMA database_list")
+                .map_err(|e| AceError::Query(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| AceError::Query(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| AceError::Query(e.to_string()))?);
+            }
+            Ok(out)
+        })
+        .await
     }
 
     async fn use_database(&self, _name: &str) -> AceResult<()> {
@@ -452,171 +481,167 @@ impl Connection for SqliteConnection {
     }
 
     async fn list_objects(&self, _database: &str) -> AceResult<Vec<DatabaseObject>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AceError::Connection(e.to_string()))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') \
-                 AND name NOT LIKE 'sqlite_%' ORDER BY name",
-            )
-            .map_err(|e| AceError::Query(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| AceError::Query(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            let (name, kind) = r.map_err(|e| AceError::Query(e.to_string()))?;
-            out.push(DatabaseObject {
-                name,
-                kind: if kind == "view" {
-                    ObjectKind::View
-                } else {
-                    ObjectKind::Table
-                },
-                engine: Some("SQLite".into()),
-                rows_estimate: None,
-                data_length: None,
-                comment: None,
-                pinned: false,
-            });
-        }
-        Ok(out)
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name, type FROM sqlite_master WHERE type IN ('table','view') \
+                     AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )
+                .map_err(|e| AceError::Query(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| AceError::Query(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (name, kind) = r.map_err(|e| AceError::Query(e.to_string()))?;
+                out.push(DatabaseObject {
+                    name,
+                    kind: if kind == "view" {
+                        ObjectKind::View
+                    } else {
+                        ObjectKind::Table
+                    },
+                    engine: Some("SQLite".into()),
+                    rows_estimate: None,
+                    data_length: None,
+                    comment: None,
+                    pinned: false,
+                });
+            }
+            Ok(out)
+        })
+        .await
     }
 
     async fn table_meta(&self, database: &str, table: &str) -> AceResult<TableMeta> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AceError::Connection(e.to_string()))?;
-        let mut stmt = conn
-            .prepare(&format!(
-                "PRAGMA table_info(\"{}\")",
-                table.replace('"', "\"\"")
-            ))
-            .map_err(|e| AceError::Query(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, i64>(5)?,
+        let database = database.to_owned();
+        let table = table.to_owned();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "PRAGMA table_info(\"{}\")",
+                    table.replace('"', "\"\"")
                 ))
-            })
-            .map_err(|e| AceError::Query(e.to_string()))?;
-        let mut columns = Vec::new();
-        for (i, r) in rows.enumerate() {
-            let (name, dtype, notnull, default, pk) =
-                r.map_err(|e| AceError::Query(e.to_string()))?;
-            columns.push(ColumnMeta {
-                name,
-                data_type: dtype.clone(),
-                full_type: dtype,
-                nullable: notnull == 0,
-                primary_key: pk != 0,
-                auto_increment: false,
-                default,
-                extra: None,
+                .map_err(|e| AceError::Query(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })
+                .map_err(|e| AceError::Query(e.to_string()))?;
+            let mut columns = Vec::new();
+            for (i, r) in rows.enumerate() {
+                let (name, dtype, notnull, default, pk) =
+                    r.map_err(|e| AceError::Query(e.to_string()))?;
+                columns.push(ColumnMeta {
+                    name,
+                    data_type: dtype.clone(),
+                    full_type: dtype,
+                    nullable: notnull == 0,
+                    primary_key: pk != 0,
+                    auto_increment: false,
+                    default,
+                    extra: None,
+                    comment: None,
+                    charset: None,
+                    collation: None,
+                    unsigned: false,
+                    zerofill: false,
+                    character_maximum_length: None,
+                    numeric_precision: None,
+                    numeric_scale: None,
+                    ordinal_position: (i + 1) as u32,
+                });
+            }
+            let create_sql: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type IN ('table','view') AND name=?1",
+                    [&table],
+                    |r| r.get(0),
+                )
+                .ok();
+            let indexes = query_sqlite_indexes(conn, &table).unwrap_or_default();
+            let foreign_keys = query_sqlite_foreign_keys(conn, &table).unwrap_or_default();
+            Ok(TableMeta {
+                name: table,
+                database,
+                engine: Some("SQLite".into()),
+                charset: Some("UTF-8".into()),
+                collation: Some("BINARY".into()),
                 comment: None,
-                charset: None,
-                collation: None,
-                unsigned: false,
-                zerofill: false,
-                character_maximum_length: None,
-                numeric_precision: None,
-                numeric_scale: None,
-                ordinal_position: (i + 1) as u32,
-            });
-        }
-        let create_sql: Option<String> = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type IN ('table','view') AND name=?1",
-                [table],
-                |r| r.get(0),
-            )
-            .ok();
-        let indexes = query_sqlite_indexes(&conn, table).unwrap_or_default();
-        let foreign_keys = query_sqlite_foreign_keys(&conn, table).unwrap_or_default();
-        Ok(TableMeta {
-            name: table.to_string(),
-            database: database.to_string(),
-            engine: Some("SQLite".into()),
-            charset: Some("UTF-8".into()),
-            collation: Some("BINARY".into()),
-            comment: None,
-            auto_increment: None,
-            create_options: None,
-            columns,
-            indexes,
-            foreign_keys,
-            create_sql,
+                auto_increment: None,
+                create_options: None,
+                columns,
+                indexes,
+                foreign_keys,
+                create_sql,
+            })
         })
+        .await
     }
 
     async fn list_indexes(&self, _database: &str, table: &str) -> AceResult<Vec<IndexMeta>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AceError::Connection(e.to_string()))?;
-        query_sqlite_indexes(&conn, table)
+        let table = table.to_owned();
+        self.with_conn(move |conn| query_sqlite_indexes(conn, &table))
+            .await
     }
     async fn list_foreign_keys(
         &self,
         _database: &str,
         table: &str,
     ) -> AceResult<Vec<ForeignKeyMeta>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AceError::Connection(e.to_string()))?;
-        query_sqlite_foreign_keys(&conn, table)
+        let table = table.to_owned();
+        self.with_conn(move |conn| query_sqlite_foreign_keys(conn, &table))
+            .await
     }
     async fn list_triggers(&self, _database: &str, table: &str) -> AceResult<Vec<TriggerMeta>> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AceError::Connection(e.to_string()))?;
-        let mut stmt = conn
-            .prepare("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name=?1 ORDER BY name")
-            .map_err(|e| AceError::Query(e.to_string()))?;
-        let rows = stmt
-            .query_map([table], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            })
-            .map_err(|e| AceError::Query(e.to_string()))?;
-        let mut out = Vec::new();
-        for r in rows {
-            let (name, sql) = r.map_err(|e| AceError::Query(e.to_string()))?;
-            let statement = sql.unwrap_or_default();
-            let upper = statement.to_uppercase();
-            let timing = if upper.contains("BEFORE") {
-                "BEFORE"
-            } else if upper.contains("INSTEAD OF") {
-                "INSTEAD OF"
-            } else {
-                "AFTER"
-            };
-            let event = if upper.contains("INSERT") {
-                "INSERT"
-            } else if upper.contains("UPDATE") {
-                "UPDATE"
-            } else if upper.contains("DELETE") {
-                "DELETE"
-            } else {
-                ""
-            };
-            out.push(TriggerMeta {
-                name,
-                timing: timing.into(),
-                event: event.into(),
-                statement,
-                definer: None,
-            });
-        }
-        Ok(out)
+        let table = table.to_owned();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name=?1 ORDER BY name")
+                .map_err(|e| AceError::Query(e.to_string()))?;
+            let rows = stmt
+                .query_map([&table], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .map_err(|e| AceError::Query(e.to_string()))?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (name, sql) = r.map_err(|e| AceError::Query(e.to_string()))?;
+                let statement = sql.unwrap_or_default();
+                let upper = statement.to_uppercase();
+                let timing = if upper.contains("BEFORE") {
+                    "BEFORE"
+                } else if upper.contains("INSTEAD OF") {
+                    "INSTEAD OF"
+                } else {
+                    "AFTER"
+                };
+                let event = if upper.contains("INSERT") {
+                    "INSERT"
+                } else if upper.contains("UPDATE") {
+                    "UPDATE"
+                } else if upper.contains("DELETE") {
+                    "DELETE"
+                } else {
+                    ""
+                };
+                out.push(TriggerMeta {
+                    name,
+                    timing: timing.into(),
+                    event: event.into(),
+                    statement,
+                    definer: None,
+                });
+            }
+            Ok(out)
+        })
+        .await
     }
 
     async fn execute(
@@ -755,5 +780,24 @@ mod query_tests {
             .await
             .unwrap();
         assert_eq!(result.rows, vec![vec![Value::I64(1)]]);
+    }
+
+    #[test]
+    fn sqlite_params_supports_bool_temporal_and_json() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let time = chrono::NaiveTime::from_hms_opt(9, 8, 7).unwrap();
+        let params = sqlite_params(&[
+            Value::Bool(true),
+            Value::Date(date),
+            Value::Time(time),
+            Value::DateTime(date.and_time(time)),
+            Value::Json(serde_json::json!({"a": 1})),
+        ])
+        .unwrap();
+        assert_eq!(params[0], SqliteValue::Integer(1));
+        assert_eq!(params[1], SqliteValue::Text("2026-12-16".into()));
+        assert_eq!(params[2], SqliteValue::Text("09:08:07".into()));
+        assert_eq!(params[3], SqliteValue::Text("2026-12-16 09:08:07".into()));
+        assert_eq!(params[4], SqliteValue::Text("{\"a\":1}".into()));
     }
 }

@@ -1,5 +1,3 @@
-// Created by worker on 2026-12-05
-
 use crate::query_error;
 use ace_core::{AceError, AceResult};
 use ace_driver::{

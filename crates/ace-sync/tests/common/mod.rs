@@ -1,5 +1,3 @@
-// Created by Claude on 2026-12-14
-
 //! 各引擎 live 测试共用的辅助函数。
 #![allow(dead_code)]
 

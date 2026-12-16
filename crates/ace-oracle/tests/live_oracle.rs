@@ -1,5 +1,3 @@
-// Created by worker on 2026-12-05
-
 use ace_core::{parse_connection_string, EngineKind, Value};
 use ace_driver::{CancelToken, QueryOptions};
 

@@ -55,7 +55,6 @@ struct Site {
     schema: String,
     short_name: String,
     label: String,
-    tab_conn_id: Option<Uuid>,
 }
 
 impl Site {
@@ -102,7 +101,6 @@ impl Site {
             schema,
             short_name,
             label,
-            tab_conn_id: Some(s.conn.id()),
         }
     }
 
@@ -146,7 +144,34 @@ impl Site {
             schema,
             short_name,
             label,
-            tab_conn_id: None,
+        }
+    }
+
+    fn from_same_db_schema(s: &WorkspaceSession, schema: &str) -> Self {
+        let db = s.current_db.as_str();
+        let info = Self::connection_for_database(s.info.clone(), db);
+        let conn_name = if s.info.name.trim().is_empty() {
+            s.info.display_host().to_string()
+        } else {
+            s.info.name.clone()
+        };
+        let short_name = if !schema.is_empty() && schema != "public" {
+            format!("{conn_name} / {db}.{schema}")
+        } else {
+            format!("{conn_name} / {db}")
+        };
+        let label = format!(
+            "{conn_name} · {}:{} / {db} / {schema}  ({})",
+            s.info.host,
+            s.info.port,
+            t_str(Msg::SyncSameServerTag)
+        );
+        Self {
+            key: format!("sch:{}:{db}:{schema}", s.conn.id()),
+            info,
+            schema: schema.to_string(),
+            short_name,
+            label,
         }
     }
 
@@ -255,11 +280,28 @@ pub struct SyncState {
     _subscriptions: Vec<Subscription>,
 }
 
+fn is_system_schema(schema: &str) -> bool {
+    let lower = schema.to_ascii_lowercase();
+    matches!(lower.as_str(), "pg_catalog" | "information_schema")
+        || lower.starts_with("pg_toast")
+        || lower.starts_with("pg_temp")
+}
+
+fn close_plan_in_background(plan: Option<Plan>) {
+    if let Some(plan) = plan {
+        let pair = plan.into_pair();
+        tokio_rt().spawn(async move {
+            pair.close().await;
+        });
+    }
+}
+
 impl Drop for SyncState {
     fn drop(&mut self) {
         if let Some(c) = &self.running {
             c.cancel();
         }
+        close_plan_in_background(self.plan.take());
     }
 }
 
@@ -277,7 +319,7 @@ impl SyncState {
     }
 
     fn reset_plan(&mut self) {
-        self.plan = None;
+        close_plan_in_background(self.plan.take());
         self.status.clear();
         self.status_is_error = false;
         self.active_table = None;
@@ -315,6 +357,20 @@ impl AceApp {
             };
             if session.info.engine == EngineKind::Sqlite {
                 continue;
+            }
+            if session.info.engine.is_postgres_family() && !session.current_db.is_empty() {
+                for schema in &session.schemas {
+                    if schema.is_empty() || is_system_schema(schema) {
+                        continue;
+                    }
+                    let candidate = Site::from_same_db_schema(session, schema);
+                    if !sites
+                        .iter()
+                        .any(|existing| same_endpoint(existing, &candidate))
+                    {
+                        sites.push(candidate);
+                    }
+                }
             }
             for db in &session.databases {
                 if db.is_empty() || is_system_database(session.info.engine, db) {
@@ -852,7 +908,8 @@ impl AceApp {
             }
             taken
         } else {
-            sync.plan.take()
+            close_plan_in_background(sync.plan.take());
+            None
         };
 
         let mode = if apply {
@@ -875,7 +932,7 @@ impl AceApp {
         sync.running_apply = apply;
         sync.status = t_str(Msg::SyncConnecting).to_string();
         sync.status_is_error = false;
-        let target_tab_conn_id = target.tab_conn_id;
+        let target_for_refresh = target.clone();
         let target_schema = target.schema.clone();
         cx.notify();
 
@@ -887,19 +944,48 @@ impl AceApp {
             let pair = if let Some(plan) = plan {
                 let pair = plan.pair();
                 if apply {
-                    plan.apply(commit, &cancel, report).await?;
+                    if let Err(err) = plan.apply(commit, &cancel, report).await {
+                        pair.close().await;
+                        return Err(err);
+                    }
                 }
                 pair
             } else {
-                Pair::new(source.open().await?, target.open().await?).await?
+                let src = source.open().await?;
+                let dst = match target.open().await {
+                    Ok(dst) => dst,
+                    Err(err) => {
+                        let _ = src.connection.close().await;
+                        return Err(err.into());
+                    }
+                };
+                match Pair::new(src.clone(), dst.clone()).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = tokio::join!(src.connection.close(), dst.connection.close());
+                        return Err(err);
+                    }
+                }
             };
-            let mut next = pair.compare(&names, mode, &cancel, report).await?;
+            let mut next = match pair.compare(&names, mode, &cancel, report).await {
+                Ok(plan) => plan,
+                Err(err) => {
+                    pair.close().await;
+                    return Err(err);
+                }
+            };
             if combined
                 && mode == Mode::Structure
                 && !next.pending()
                 && next.tables().iter().all(|t| t.blocked.is_none())
             {
-                next = pair.compare(&names, data_mode, &cancel, report).await?;
+                next = match pair.compare(&names, data_mode, &cancel, report).await {
+                    Ok(plan) => plan,
+                    Err(err) => {
+                        pair.close().await;
+                        return Err(err);
+                    }
+                };
             }
             let objects = if apply {
                 pair.target_objects().await.ok()
@@ -952,18 +1038,25 @@ impl AceApp {
                             }
                         }
                         sync.plan = Some(plan);
-                        if let (Some(objects), Some(conn_id)) = (objects, target_tab_conn_id) {
-                            if let Some(dst) = app
-                                .tabs
-                                .iter_mut()
-                                .filter_map(|t| t.session.as_mut())
-                                .find(|x| {
-                                    x.conn.id() == conn_id && x.object_schema() == target_schema
-                                })
-                            {
-                                dst.replace_schema_objects(&target_schema, objects.clone());
-                                dst.schema_catalog
-                                    .set_schema_tables(&target_schema, &objects);
+                        if let Some(objects) = objects {
+                            for dst in app.tabs.iter_mut().filter_map(|t| t.session.as_mut()) {
+                                let dst_site = Site::from_session(dst);
+                                let matches_endpoint = same_endpoint(&dst_site, &target_for_refresh)
+                                    || (dst.info.engine.is_postgres_family()
+                                        && dst.info.engine == target_for_refresh.info.engine
+                                        && dst.info.host.eq_ignore_ascii_case(&target_for_refresh.info.host)
+                                        && dst.info.port == target_for_refresh.info.port
+                                        && dst.current_db
+                                            == target_for_refresh
+                                                .info
+                                                .database
+                                                .as_deref()
+                                                .unwrap_or(""));
+                                if matches_endpoint {
+                                    dst.replace_schema_objects(&target_schema, objects.clone());
+                                    dst.schema_catalog
+                                        .set_schema_tables(&target_schema, &objects);
+                                }
                             }
                         }
                     }

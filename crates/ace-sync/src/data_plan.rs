@@ -1,5 +1,3 @@
-// Created by Codex on 2026-12-07
-
 use crate::{DataBaseline, Mode, Note, Statement};
 use ace_core::{AceError, AceResult};
 use serde::{Deserialize, Serialize};

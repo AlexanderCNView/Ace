@@ -1,5 +1,3 @@
-// Created by worker on 2026-12-05
-
 mod digest;
 mod key;
 
@@ -204,7 +202,7 @@ impl Table {
             && right
                 .create_sql
                 .as_deref()
-                .is_some_and(|sql| sql.to_ascii_uppercase().contains("ON CONFLICT"))
+                .is_some_and(|sql| engine::sqlite_ddl_has_keyword(sql, "ON CONFLICT"))
         {
             return Err(Note::SqliteOnConflict.into());
         }

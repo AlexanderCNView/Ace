@@ -1,5 +1,3 @@
-// Created by worker on 2026-12-05
-
 mod generic;
 mod mysql;
 mod oracle;
@@ -29,8 +27,10 @@ pub(crate) async fn compare(
     check_cancel(cancel)?;
     let source_tables = names(&source_objects, ObjectKind::Table);
     let target_tables = names(&target_objects, ObjectKind::Table);
-    let source_views = names(&source_objects, ObjectKind::View);
-    let target_views = names(&target_objects, ObjectKind::View);
+    let mut source_views = names(&source_objects, ObjectKind::View);
+    source_views.extend(names(&source_objects, ObjectKind::MaterializedView));
+    let mut target_views = names(&target_objects, ObjectKind::View);
+    target_views.extend(names(&target_objects, ObjectKind::MaterializedView));
     let scope: BTreeSet<_> = if tables.is_empty() {
         source_tables.union(&target_tables).copied().collect()
     } else {

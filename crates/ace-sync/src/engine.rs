@@ -1,5 +1,3 @@
-// Created by Claude on 2026-12-14
-
 //! 会话、身份与目录查询上的引擎差异。值与 SQL 表达式上的差异在 data.rs 按 Family 分派。
 
 use crate::Endpoint;
@@ -52,27 +50,43 @@ pub(crate) struct Identity {
 
 pub(crate) async fn identity(endpoint: &Endpoint, cancel: &CancelToken) -> AceResult<Identity> {
     let engine = endpoint.engine();
-    let sql = match (endpoint.family(), engine) {
-        (Family::Mysql, EngineKind::MariaDb) => {
-            "SELECT @@hostname, @@port, @@datadir, @@lower_case_table_names"
-        }
-        (Family::Mysql, _) => "SELECT @@server_uuid, @@lower_case_table_names",
-        (Family::Oracle, _) => {
-            "SELECT SYS_CONTEXT('USERENV', 'DB_UNIQUE_NAME'), SYS_CONTEXT('USERENV', 'CON_NAME') FROM SYS.DUAL"
-        }
-        (Family::Postgres, _) => {
-            "SELECT inet_server_addr()::text, inet_server_port()::text, d.datname::text, d.oid::text \
-             FROM pg_database d WHERE d.datname = current_database()"
-        }
-        (Family::Sqlite, _) => "SELECT file FROM pragma_database_list WHERE name = 'main'",
+    let mut database = if endpoint.family() == Family::Postgres {
+        let primary = "SELECT system_identifier::text, d.datname::text, d.oid::text \
+                       FROM pg_control_system(), pg_database d \
+                       WHERE d.datname = current_database()";
+        let fallback = "SELECT COALESCE(inet_server_addr()::text, current_setting('unix_socket_directories', true)), \
+                        COALESCE(inet_server_port()::text, current_setting('port', true)), \
+                        d.datname::text, d.oid::text \
+                        FROM pg_database d WHERE d.datname = current_database()";
+        let rows = match endpoint.execute(primary, cancel).await {
+            Ok(rows) if !rows.is_empty() => rows,
+            Err(AceError::Cancelled) => return Err(AceError::Cancelled),
+            _ => endpoint.execute(fallback, cancel).await?,
+        };
+        rows.into_iter()
+            .next()
+            .filter(|row| !row.is_empty())
+            .ok_or_else(|| AceError::Connection("Could not verify the server identity".into()))?
+    } else {
+        let sql = match (endpoint.family(), engine) {
+            (Family::Mysql, EngineKind::MariaDb) => {
+                "SELECT @@hostname, @@port, @@datadir, @@lower_case_table_names"
+            }
+            (Family::Mysql, _) => "SELECT @@server_uuid, @@lower_case_table_names",
+            (Family::Oracle, _) => {
+                "SELECT SYS_CONTEXT('USERENV', 'DB_UNIQUE_NAME'), SYS_CONTEXT('USERENV', 'CON_NAME') FROM SYS.DUAL"
+            }
+            (Family::Sqlite, _) => "SELECT file FROM pragma_database_list WHERE name = 'main'",
+            (Family::Postgres, _) => unreachable!(),
+        };
+        endpoint
+            .execute(sql, cancel)
+            .await?
+            .into_iter()
+            .next()
+            .filter(|row| !row.is_empty())
+            .ok_or_else(|| AceError::Connection("Could not verify the server identity".into()))?
     };
-    let mut database = endpoint
-        .execute(sql, cancel)
-        .await?
-        .into_iter()
-        .next()
-        .filter(|row| !row.is_empty())
-        .ok_or_else(|| AceError::Connection("Could not verify the server identity".into()))?;
     let mut namespace = endpoint.namespace.clone();
     match endpoint.family() {
         Family::Mysql => {
@@ -223,32 +237,193 @@ pub(crate) async fn cascading_updates(
     Ok(!endpoint.query_table(sql, table, cancel).await?.is_empty())
 }
 
-/// PostgreSQL 显式写入键值不会推进序列；插入后把表自有的递增序列推进到最大值。
+/// PostgreSQL / Oracle 显式写入键值不会推进序列；插入后把表自有的递增序列推进到最大值。
 pub(crate) async fn advance_sequences(
     target: &Endpoint,
     meta: &TableMeta,
     cancel: &CancelToken,
 ) -> AceResult<()> {
-    if target.family() != Family::Postgres {
-        return Ok(());
-    }
     let dialect = target.connection.dialect();
     let table = target.qualified(&meta.name);
-    for column in meta.columns.iter().filter(|column| column.auto_increment) {
-        let sql = format!(
-            "SELECT setval(v.seq, v.top) FROM (
-                 SELECT pg_get_serial_sequence($1::text, $2::text)::regclass AS seq,
-                        (SELECT max({column}) FROM {table}) AS top
-             ) v JOIN pg_sequence s ON s.seqrelid = v.seq
-             WHERE v.top IS NOT NULL AND s.seqincrement = 1 AND NOT s.seqcycle
-               AND v.top > COALESCE(pg_sequence_last_value(v.seq), s.seqstart - 1)",
-            column = dialect.quote_ident(&column.name),
-        );
-        let params = [
-            Value::from(table.as_str()),
-            Value::from(column.name.as_str()),
-        ];
-        target.query(&sql, &params, cancel).await?;
+    match target.family() {
+        Family::Postgres => {
+            for column in meta.columns.iter().filter(|column| column.auto_increment) {
+                let sql = format!(
+                    "SELECT setval(v.seq, v.top) FROM (
+                         SELECT pg_get_serial_sequence($1::text, $2::text)::regclass AS seq,
+                                (SELECT max({column}) FROM {table}) AS top
+                     ) v JOIN pg_sequence s ON s.seqrelid = v.seq
+                     WHERE v.top IS NOT NULL AND s.seqincrement = 1 AND NOT s.seqcycle
+                       AND v.top > COALESCE(pg_sequence_last_value(v.seq), s.seqstart - 1)",
+                    column = dialect.quote_ident(&column.name),
+                );
+                let params = [
+                    Value::from(table.as_str()),
+                    Value::from(column.name.as_str()),
+                ];
+                target.query(&sql, &params, cancel).await?;
+            }
+        }
+        Family::Oracle => {
+            let identity_columns: Vec<_> = meta
+                .columns
+                .iter()
+                .filter(|column| column.auto_increment)
+                .collect();
+            if identity_columns.is_empty() {
+                return Ok(());
+            }
+            let rows = target
+                .query_table(
+                    "SELECT column_name, generation_type \
+                     FROM all_tab_identity_cols \
+                     WHERE owner = :1 AND table_name = :2",
+                    &meta.name,
+                    cancel,
+                )
+                .await?;
+            for row in rows {
+                let Some(col_name) = row.first().and_then(Value::as_str) else {
+                    continue;
+                };
+                let generation = row.get(1).and_then(Value::as_str).unwrap_or("");
+                if !generation.eq_ignore_ascii_case("BY DEFAULT") {
+                    continue;
+                }
+                let col = dialect.quote_ident(col_name);
+                let sql = format!(
+                    "ALTER TABLE {table} MODIFY ({col} GENERATED BY DEFAULT AS IDENTITY (START WITH LIMIT VALUE))"
+                );
+                target.execute(&sql, cancel).await?;
+            }
+        }
+        Family::Mysql | Family::Sqlite => {}
     }
     Ok(())
+}
+
+/// 提取 SQLite DDL 中未加引号且不在字符串/注释里的词元（全大写），避免把列名或注释里的单词误判为关键字。
+pub(crate) fn sqlite_ddl_has_keyword(sql: &str, phrase: &str) -> bool {
+    let want: Vec<String> = phrase
+        .split_whitespace()
+        .map(str::to_ascii_uppercase)
+        .collect();
+    if want.is_empty() {
+        return false;
+    }
+    let tokens = sqlite_unquoted_words(sql);
+    tokens.windows(want.len()).any(|window| window == want.as_slice())
+}
+
+fn sqlite_unquoted_words(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut words = Vec::new();
+    while i < len {
+        match bytes[i] {
+            // 行注释 -- ...
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            // 块注释 /* ... */
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+            }
+            // 单引号字符串 / 双引号标识符 / 反引号标识符
+            q @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == q {
+                        if i + 1 < len && bytes[i + 1] == q {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            // 方括号标识符 [...]
+            b'[' => {
+                i += 1;
+                while i < len && bytes[i] != b']' {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                i += 1;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                words.push(sql[start..i].to_ascii_uppercase());
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    words
+}
+
+#[cfg(test)]
+mod sqlite_keyword_tests {
+    use super::*;
+
+    #[test]
+    fn ignores_keywords_inside_identifiers_strings_and_comments() {
+        let ddl = r#"CREATE TABLE "check_records" (
+            id INTEGER PRIMARY KEY,
+            "conflict_status" TEXT DEFAULT 'ON CONFLICT REPLACE',
+            `strict_mode` INTEGER,
+            [generated_as] TEXT,
+            check_count INTEGER, -- CHECK (id > 0) WITHOUT ROWID
+            /* REFERENCES other(id) COLLATE NOCASE */
+            as_of_date TEXT
+        )"#;
+        for kw in [
+            "CHECK",
+            "GENERATED",
+            "VIRTUAL",
+            "WITHOUT ROWID",
+            "STRICT",
+            "COLLATE",
+            "CONFLICT",
+            "ON CONFLICT",
+            "REFERENCES",
+            "AS",
+            "AUTOINCREMENT",
+        ] {
+            assert!(!sqlite_ddl_has_keyword(ddl, kw), "false positive on {kw}");
+        }
+    }
+
+    #[test]
+    fn detects_real_sqlite_ddl_keywords() {
+        assert!(sqlite_ddl_has_keyword(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v INT CHECK (v > 0)) STRICT",
+            "AUTOINCREMENT"
+        ));
+        assert!(sqlite_ddl_has_keyword(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INT UNIQUE ON CONFLICT REPLACE) WITHOUT ROWID",
+            "ON CONFLICT"
+        ));
+        assert!(sqlite_ddl_has_keyword(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INT) WITHOUT ROWID",
+            "WITHOUT ROWID"
+        ));
+    }
 }

@@ -1,5 +1,3 @@
-// Created by worker on 2026-12-05
-
 use ace_driver::ColumnMeta;
 use std::collections::BTreeMap;
 

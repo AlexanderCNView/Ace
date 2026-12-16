@@ -1,5 +1,3 @@
-// Created by Codex on 2026-12-07
-
 use super::{check_cancel, integer, merge_order, write_change, DataKind, Table, TableWriter};
 use crate::{Endpoint, Error, Note, ProgressReporter, Result};
 use ace_core::{AceError, AceResult, EngineKind, Value};

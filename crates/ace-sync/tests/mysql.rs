@@ -1,5 +1,3 @@
-// Created by Codex on 2026-12-05
-
 use ace_core::parse_connection_string;
 use ace_driver::{CancelToken, QueryOptions};
 use ace_sync::{Commit, Mode, Pair};

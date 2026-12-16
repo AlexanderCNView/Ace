@@ -1,5 +1,3 @@
-// Created by worker on 2026-12-05
-
 use crate::Endpoint;
 use ace_core::{AceError, AceResult, Value};
 use ace_driver::{CancelToken, ColumnMeta, Dialect, TableMeta};

@@ -16,3 +16,7 @@ futures = { workspace = true }
 rusqlite = { workspace = true, features = ["hooks"] }
 tokio = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+chrono = { workspace = true }
+serde_json = { workspace = true }
