@@ -153,13 +153,6 @@ pub async fn import_csv_into(
         EngineKind::Mysql | EngineKind::MariaDb => {
             Some(format!("{prefix}{})", vec!["?"; mappings.len()].join(", ")))
         }
-        EngineKind::Oracle => Some(format!(
-            "{prefix}{})",
-            (1..=mappings.len())
-                .map(|index| format!(":{index}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
         _ => None,
     };
 
@@ -183,22 +176,27 @@ pub async fn import_csv_into(
             }
         }
         let line = record.position().map_or(line, csv::Position::line);
-        let fields = mappings.iter().map(|(index, _)| &record[*index]);
+        let fields: Vec<&str> = mappings.iter().map(|(index, _)| &record[*index]).collect();
         let result = if let Some(statement) = &bound {
             let values = fields
+                .iter()
                 .map(|field| {
                     if field.is_empty() {
                         Value::Null
                     } else {
-                        Value::from(field)
+                        Value::from(*field)
                     }
                 })
                 .collect::<Vec<_>>();
             conn.execute_bound(statement, &values, QueryOptions::default(), cancel.child())
                 .await
+        } else if engine == EngineKind::Oracle {
+            let (statement, values) = oracle_csv_insert_statement(&prefix, &fields);
+            conn.execute_bound(&statement, &values, QueryOptions::default(), cancel.child())
+                .await
         } else {
             let mut statement = prefix.clone();
-            for (index, field) in fields.enumerate() {
+            for (index, field) in fields.iter().enumerate() {
                 if index != 0 {
                     statement.push_str(", ");
                 }
@@ -296,6 +294,25 @@ fn append_csv_literal(sql: &mut String, engine: EngineKind, field: &str) {
         }
         sql.push('\'');
     }
+}
+
+fn oracle_csv_insert_statement(prefix: &str, fields: &[&str]) -> (String, Vec<Value>) {
+    let mut statement = prefix.to_owned();
+    let mut values = Vec::new();
+    for (index, field) in fields.iter().enumerate() {
+        if index != 0 {
+            statement.push_str(", ");
+        }
+        if field.is_empty() {
+            statement.push_str("NULL");
+        } else {
+            values.push(Value::from(*field));
+            use std::fmt::Write as _;
+            let _ = write!(statement, ":{}", values.len());
+        }
+    }
+    statement.push(')');
+    (statement, values)
 }
 
 /// Stream a SQL file into individual statements.
@@ -437,5 +454,28 @@ pub fn detect_import_kind(path: &Path) -> &'static str {
             }
             "csv"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oracle_csv_insert_uses_sql_null_literal_for_empty_fields() {
+        let prefix = "INSERT INTO \"APP\".\"T\" (\"A\", \"B\", \"C\") VALUES (";
+        let (sql, params) = oracle_csv_insert_statement(prefix, &["1", "", "hello"]);
+        assert_eq!(
+            sql,
+            "INSERT INTO \"APP\".\"T\" (\"A\", \"B\", \"C\") VALUES (:1, NULL, :2)"
+        );
+        assert_eq!(params, vec![Value::from("1"), Value::from("hello")]);
+
+        let (all_null_sql, all_null_params) = oracle_csv_insert_statement(prefix, &["", "", ""]);
+        assert_eq!(
+            all_null_sql,
+            "INSERT INTO \"APP\".\"T\" (\"A\", \"B\", \"C\") VALUES (NULL, NULL, NULL)"
+        );
+        assert!(all_null_params.is_empty());
     }
 }

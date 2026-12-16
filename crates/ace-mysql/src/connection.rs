@@ -780,8 +780,13 @@ async fn check_mysql_sync_table(
     statement: &BoundStatement,
     grants: &[String],
 ) -> AceResult<()> {
-    let can_inspect = can_inspect_triggers(grants, &statement.namespace, &statement.table)
-        || has_trigger_privilege_in_schema(conn, &statement.namespace, &statement.table).await?;
+    let can_inspect = match can_inspect_triggers(grants, &statement.namespace, &statement.table) {
+        TriggerGrant::Granted => true,
+        TriggerGrant::Revoked => false,
+        TriggerGrant::Unknown => {
+            has_trigger_privilege_in_schema(conn, &statement.namespace, &statement.table).await?
+        }
+    };
     if !can_inspect {
         return Err(AceError::NotSupported(format!(
             "Cannot verify target triggers for {}.{} with the current privileges",
@@ -926,8 +931,16 @@ fn mysql_schema_pattern_matches(pattern: &str, namespace: &str) -> bool {
     dp[target.len()]
 }
 
-fn can_inspect_triggers(grants: &[String], namespace: &str, table: &str) -> bool {
-    let mut permitted = false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriggerGrant {
+    Granted,
+    Revoked,
+    Unknown,
+}
+
+fn can_inspect_triggers(grants: &[String], namespace: &str, table: &str) -> TriggerGrant {
+    let mut granted = false;
+    let mut global_revoked = false;
     for grant in grants {
         let Some((privileges, scope)) = grant.split_once(" ON ") else {
             continue;
@@ -960,14 +973,28 @@ fn can_inspect_triggers(grants: &[String], namespace: &str, table: &str) -> bool
         let matches_table = grant_schema == namespace && grant_table == table;
         if matches_schema || matches_table {
             if verb == "REVOKE" {
-                return false;
+                return TriggerGrant::Revoked;
             }
-            permitted |= verb == "GRANT";
+            if verb == "GRANT" {
+                granted = true;
+            }
         } else if matches_global {
-            permitted |= verb == "GRANT";
+            if verb == "REVOKE" {
+                granted = false;
+                global_revoked = true;
+            } else if verb == "GRANT" {
+                granted = true;
+                global_revoked = false;
+            }
         }
     }
-    permitted
+    if granted {
+        TriggerGrant::Granted
+    } else if global_revoked {
+        TriggerGrant::Revoked
+    } else {
+        TriggerGrant::Unknown
+    }
 }
 
 #[cfg(test)]
@@ -1016,20 +1043,61 @@ mod tests {
         let escaped_schema = vec![
             "GRANT TRIGGER ON `my\\_app\\_db`.* TO `sync`@`%`".to_owned(),
         ];
-        assert!(can_inspect_triggers(&escaped_schema, "my_app_db", "orders"));
-        assert!(!can_inspect_triggers(&escaped_schema, "myXappXdb", "orders"));
+        assert_eq!(
+            can_inspect_triggers(&escaped_schema, "my_app_db", "orders"),
+            TriggerGrant::Granted
+        );
+        assert_eq!(
+            can_inspect_triggers(&escaped_schema, "myXappXdb", "orders"),
+            TriggerGrant::Unknown
+        );
 
         let wildcard_schema = vec![
             "GRANT ALL PRIVILEGES ON `tenant_%`.* TO `sync`@`%`".to_owned(),
         ];
-        assert!(can_inspect_triggers(&wildcard_schema, "tenant_42", "orders"));
-        assert!(!can_inspect_triggers(&wildcard_schema, "other_42", "orders"));
+        assert_eq!(
+            can_inspect_triggers(&wildcard_schema, "tenant_42", "orders"),
+            TriggerGrant::Granted
+        );
+        assert_eq!(
+            can_inspect_triggers(&wildcard_schema, "other_42", "orders"),
+            TriggerGrant::Unknown
+        );
 
-        let revoked = vec![
+        let revoked_table = vec![
             "GRANT ALL PRIVILEGES ON *.* TO `sync`@`%`".to_owned(),
             "REVOKE TRIGGER ON `app_db`.`orders` FROM `sync`@`%`".to_owned(),
         ];
-        assert!(!can_inspect_triggers(&revoked, "app_db", "orders"));
-        assert!(can_inspect_triggers(&revoked, "app_db", "users"));
+        assert_eq!(
+            can_inspect_triggers(&revoked_table, "app_db", "orders"),
+            TriggerGrant::Revoked
+        );
+        assert_eq!(
+            can_inspect_triggers(&revoked_table, "app_db", "users"),
+            TriggerGrant::Granted
+        );
+
+        let revoked_global = vec![
+            "GRANT ALL PRIVILEGES ON *.* TO `sync`@`%`".to_owned(),
+            "REVOKE TRIGGER ON *.* FROM `sync`@`%`".to_owned(),
+        ];
+        assert_eq!(
+            can_inspect_triggers(&revoked_global, "app_db", "orders"),
+            TriggerGrant::Revoked
+        );
+
+        let revoked_global_then_schema_granted = vec![
+            "GRANT ALL PRIVILEGES ON *.* TO `sync`@`%`".to_owned(),
+            "REVOKE TRIGGER ON *.* FROM `sync`@`%`".to_owned(),
+            "GRANT TRIGGER ON `app_db`.* TO `sync`@`%`".to_owned(),
+        ];
+        assert_eq!(
+            can_inspect_triggers(&revoked_global_then_schema_granted, "app_db", "orders"),
+            TriggerGrant::Granted
+        );
+        assert_eq!(
+            can_inspect_triggers(&revoked_global_then_schema_granted, "other_db", "orders"),
+            TriggerGrant::Revoked
+        );
     }
 }

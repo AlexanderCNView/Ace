@@ -1239,6 +1239,11 @@ impl Bindings {
     }
 
     fn column(&mut self, column: &Column, value: &Value) -> String {
+        // Oracle rejects a VARCHAR2-typed NULL bind on BLOB/RAW/JSON/BOOLEAN columns (ORA-00932);
+        // emitting a SQL NULL literal is valid for every Oracle column type.
+        if self.family == Family::Oracle && value.is_null() {
+            return "NULL".into();
+        }
         let bind = self.push(value);
         column.bound_value(&bind)
     }
@@ -1541,5 +1546,42 @@ mod tests {
         );
         assert_eq!(sqlite_kind("VARCHAR(20)"), DataKind::Text);
         assert_eq!(sqlite_kind("DATETIME"), DataKind::Dynamic);
+    }
+
+    #[test]
+    fn oracle_null_uses_sql_null_literal_instead_of_typed_bind() {
+        let table = table(Family::Oracle);
+        let mut insert_bindings = Bindings::new(Family::Oracle);
+        let row = vec![Value::I64(1), Value::Null, Value::Null];
+        let insert_sql = insert_statement(
+            &table,
+            &OracleDialect,
+            "\"APP\".\"ITEMS\"",
+            &row,
+            &mut insert_bindings,
+        )
+        .unwrap();
+        assert_eq!(
+            insert_sql,
+            "INSERT INTO \"APP\".\"ITEMS\" (\"id\", \"label\", \"amount\") VALUES (:1, NULL, NULL)"
+        );
+        assert_eq!(insert_bindings.params, vec![Value::I64(1)]);
+
+        let mut update_bindings = Bindings::new(Family::Oracle);
+        let old = vec![Value::I64(1), Value::from("old"), Value::from("1.50")];
+        let new = vec![Value::I64(1), Value::Null, Value::Null];
+        let update_sql = update_statement(
+            &table,
+            &OracleDialect,
+            "\"APP\".\"ITEMS\"",
+            &new,
+            &old,
+            &mut update_bindings,
+        )
+        .unwrap();
+        assert!(update_sql.starts_with(
+            "UPDATE \"APP\".\"ITEMS\" SET \"label\" = NULL, \"amount\" = NULL WHERE "
+        ));
+        assert!(!update_bindings.params.iter().any(Value::is_null));
     }
 }
