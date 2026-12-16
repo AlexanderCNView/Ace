@@ -52,6 +52,20 @@ impl AceApp {
         if sql_to_run.trim().is_empty() {
             return;
         }
+        self.execute_query_sql(tab_id, sql_to_run, window, cx);
+    }
+
+    /// Execute the given SQL in query tab and show its results.
+    fn execute_query_sql(
+        &mut self,
+        tab_id: Uuid,
+        sql_to_run: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = self.session_by_tab_mut(tab_id) else {
+            return;
+        };
         let conn = s.conn.clone();
         let raw_conn = s.raw_conn.clone();
         let engine = s.info.engine;
@@ -823,27 +837,29 @@ impl AceApp {
         editor.update(cx, |e, cx| e.set_value(formatted, window, cx));
     }
 
+    /// Run EXPLAIN for the current statement without modifying the editor.
+    ///
+    /// Uses the same rule as "run current": if text is selected, that selection is
+    /// explained; otherwise the statement at the caret is explained. Other
+    /// statements in the editor are not executed.
     pub(crate) fn explain_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self
-            .active_tab()
-            .session
-            .as_ref()
-            .map(|s| s.query_editor.clone())
-        else {
+        let tab_id = self.active_tab().id;
+        let Some(s) = self.active_tab().session.as_ref() else {
             return;
         };
-        let raw = editor.read(cx).value().to_string();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let explained = if trimmed.to_uppercase().starts_with("EXPLAIN") {
-            trimmed.to_string()
+        let editor = s.query_editor.read(cx);
+        let full_sql = editor.value().to_string();
+        let selected = editor.selected_text().to_string();
+        let cursor_offset = editor.cursor();
+        let target = if !selected.trim().is_empty() {
+            selected
         } else {
-            format!("EXPLAIN {trimmed}")
+            ace_sql::statement_at_cursor(&full_sql, cursor_offset).unwrap_or_else(|| full_sql.clone())
         };
-        editor.update(cx, |e, cx| e.set_value(explained, window, cx));
-        self.run_custom_query(false, window, cx);
+        let Some(sql_to_run) = ace_sql::explain_execution_sql(&target) else {
+            return;
+        };
+        self.execute_query_sql(tab_id, sql_to_run, window, cx);
     }
 
     pub(crate) fn load_sql_into_editor(
