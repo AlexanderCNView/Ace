@@ -8,6 +8,7 @@ use crate::gui::sql_complete::SchemaCatalog;
 use crate::views::MainViewTab;
 use ace_core::{ConnectionInfo, ConnectionMethod, EngineKind, TimeZoneMode};
 use ace_driver::meta::{
+    ObjectKind,
     DatabaseObject, ProcessInfo, ServerInfo, TableMeta, TriggerMeta, UserPrivilege,
 };
 use ace_driver::result::QueryResult;
@@ -18,7 +19,7 @@ use gpui_kit::component::input::{EditorState, InputState, TextareaState};
 use gpui_kit::component::select::{SearchableVec, SelectState};
 use gpui_kit::component::table::TableState;
 use gpui_kit::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -76,6 +77,90 @@ pub struct ConnectionDraft {
     pub(crate) subscriptions: Vec<Subscription>,
 }
 
+/// Canonical identity of a database object across multi-schema engines.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ObjectRef {
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    pub kind: ObjectKind,
+}
+
+/// Capabilities gated by `ObjectKind` so UI controls and execution paths share one rule set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectAction {
+    BrowseData,
+    EditData,
+    Truncate,
+    EditStructure,
+    Rename,
+    Duplicate,
+    Sync,
+    Export,
+    Drop,
+}
+
+/// Central permission matrix for database objects. Unknown kinds are rejected everywhere.
+pub fn object_allows(
+    engine: EngineKind,
+    kind: Option<ObjectKind>,
+    action: ObjectAction,
+) -> bool {
+    match kind {
+        Some(ObjectKind::Table) => true,
+        Some(ObjectKind::View) => match action {
+            ObjectAction::BrowseData | ObjectAction::Export | ObjectAction::Drop => true,
+            ObjectAction::Rename => engine != EngineKind::Sqlite,
+            _ => false,
+        },
+        Some(ObjectKind::MaterializedView) => match action {
+            ObjectAction::BrowseData | ObjectAction::Export | ObjectAction::Drop => true,
+            ObjectAction::Rename => engine.is_postgres_family(),
+            _ => false,
+        },
+        Some(
+            ObjectKind::Function
+            | ObjectKind::Procedure
+            | ObjectKind::Trigger
+            | ObjectKind::Event,
+        )
+        | None => false,
+    }
+}
+
+/// Pure helper for [`WorkspaceSession::is_sidebar_row_selected`] so ambiguous
+/// selection rules can be unit-tested without constructing GPUI entities.
+pub(crate) fn sidebar_row_matches_selection(
+    selected_schema: &str,
+    selected_table: Option<&str>,
+    selected_kind: Option<ObjectKind>,
+    inferred_kind: Option<ObjectKind>,
+    row_schema: &str,
+    row_name: &str,
+    row_kind: ObjectKind,
+) -> bool {
+    if selected_table != Some(row_name) || selected_schema != row_schema {
+        return false;
+    }
+    match selected_kind.or(inferred_kind) {
+        Some(selected) => selected == row_kind,
+        None => false,
+    }
+}
+
+/// Execution-time origin recorded alongside each custom query result set.
+#[derive(Debug, Clone, Default)]
+pub struct QueryResultOrigin {
+    pub source_sql: String,
+    /// Schema (or MySQL database / SQLite `main`) that actually served this result at
+    /// execution time. `None` means the source schema could not be reliably determined
+    /// (for example an unqualified PostgreSQL table whose `search_path` target could not
+    /// be resolved) — in that case result-grid UPDATE and DELETE must be disabled.
+    pub resolved_schema: Option<String>,
+    /// Whether the resolved relation is known to be a view / materialized view.
+    pub resolved_is_view: Option<bool>,
+}
+
 /// A live connected database workspace inside a tab.
 pub struct WorkspaceSession {
     pub info: ConnectionInfo,
@@ -90,14 +175,35 @@ pub struct WorkspaceSession {
 
     pub databases: Vec<String>,
     pub current_db: String,
-    /// Object namespace for metadata and DDL. PostgreSQL schema (`public` by
-    /// default), MySQL/MariaDB database, or SQLite `main`.
+    /// Sidebar-selected object namespace for browsing, metadata, and DDL.
+    /// PostgreSQL schema (`public` by default), MySQL/MariaDB database, or SQLite `main`.
     pub current_schema: String,
+    /// Connection's actual default schema used by custom SQL queries (Postgres `search_path`
+    /// head, MySQL active database, or SQLite `main`). Independent of sidebar selection so
+    /// clicking a table in another schema never redirects unqualified SQL query edits.
+    pub query_schema: String,
+    /// Schemas in the current database (Postgres/Kingbase). Empty for MySQL/SQLite.
+    pub schemas: Vec<String>,
+    /// Objects keyed by schema for the Postgres/Kingbase sidebar.
+    pub schema_objects: HashMap<String, Vec<DatabaseObject>>,
+    /// Expanded schema nodes in the sidebar.
+    pub expanded_schemas: HashSet<String>,
+    /// Collapsed kind groups (tables / views / ...) in the Postgres/Kingbase
+    /// schema tree, keyed by "schema\x1fprefix". Groups are expanded by default.
+    pub collapsed_sidebar_groups: HashSet<String>,
     pub db_select: Entity<SelectState<SearchableVec<SharedString>>>,
 
     pub objects: Vec<DatabaseObject>,
     pub object_filter: Entity<InputState>,
+    /// Cross-schema matches discovered via debounced catalog search for collapsed schemas.
+    pub search_matches: HashMap<String, Vec<DatabaseObject>>,
+    pub search_query: String,
+    pub search_seq: u64,
     pub selected_table: Option<String>,
+    /// Kind of the selected sidebar object. A view and a function (or a table)
+    /// may share a name inside one schema, so selection is identified by
+    /// (schema, name, kind). None when the kind is unknown.
+    pub selected_kind: Option<ObjectKind>,
     pub main_tab: MainViewTab,
 
     // Structure view
@@ -137,6 +243,7 @@ pub struct WorkspaceSession {
     pub query_editor: Entity<EditorState>,
     pub query_results: Vec<QueryResult>,
     pub query_source_sqls: Vec<String>,
+    pub query_result_origins: Vec<QueryResultOrigin>,
     pub active_result_idx: usize,
     pub query_result_table: Entity<TableState<AceGridDelegate>>,
     pub query_message: String,
@@ -152,6 +259,10 @@ pub struct WorkspaceSession {
     pub status: String,
     pub loading: LoadingTracker,
     pub table_load_seq: u64,
+    /// Monotonic counter for database/full-object refreshes to discard stale responses.
+    pub objects_load_seq: u64,
+    /// Per-schema monotonic counters for schema expand/refresh requests.
+    pub schema_load_seqs: HashMap<String, u64>,
     /// Cancel handle for the in-flight content/query request (if any).
     pub active_cancel: Option<ace_driver::query::CancelToken>,
     pub(crate) subscriptions: Vec<Subscription>,
@@ -165,10 +276,7 @@ impl WorkspaceSession {
         offset: usize,
     ) {
         let estimate = if self.where_clause.is_none() {
-            self.objects
-                .iter()
-                .find(|object| Some(&object.name) == self.selected_table.as_ref())
-                .and_then(|object| object.rows_estimate)
+            self.selected_object().and_then(|object| object.rows_estimate)
         } else {
             None
         };
@@ -191,6 +299,230 @@ impl WorkspaceSession {
             self.info.engine,
             &self.current_db,
             Some(&self.current_schema),
+        )
+    }
+
+    /// True when the sidebar shows a schema layer (Postgres / Kingbase).
+    pub fn uses_schema_browser(&self) -> bool {
+        self.info.engine.is_postgres_family()
+    }
+
+    /// Unified read accessor for objects in the currently active schema.
+    pub fn current_objects(&self) -> &[DatabaseObject] {
+        if self.uses_schema_browser() {
+            self.objects_in_schema(self.object_schema())
+        } else {
+            &self.objects
+        }
+    }
+
+    /// Unified read accessor for objects in a specific schema.
+    pub fn objects_in_schema(&self, schema: &str) -> &[DatabaseObject] {
+        if self.uses_schema_browser() {
+            self.schema_objects
+                .get(schema)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[])
+        } else if schema == self.object_schema() {
+            &self.objects
+        } else {
+            &[]
+        }
+    }
+
+    /// True when `schema` has already had its object list cached in memory.
+    pub fn has_schema_objects_loaded(&self, schema: &str) -> bool {
+        if self.uses_schema_browser() {
+            self.schema_objects.contains_key(schema)
+        } else {
+            schema == self.object_schema()
+        }
+    }
+
+    /// Unified write accessor that keeps `schema_objects` and `objects` synchronized.
+    pub fn replace_schema_objects(&mut self, schema: &str, objects: Vec<DatabaseObject>) {
+        if self.uses_schema_browser() {
+            let is_current = self.object_schema() == schema;
+            self.schema_objects
+                .insert(schema.to_string(), objects.clone());
+            if is_current {
+                self.objects = objects;
+            }
+        } else if self.object_schema() == schema || self.current_schema.is_empty() {
+            self.objects = objects;
+        }
+    }
+
+    /// Drop caches for schemas that no longer exist on the server and invalidate
+    /// collapsed schemas that were not refreshed in this pass so expanding them
+    /// fetches fresh metadata.
+    pub fn prune_and_invalidate_schemas(
+        &mut self,
+        valid_schemas: &[String],
+        refreshed: &HashSet<String>,
+    ) {
+        let valid: HashSet<&str> = valid_schemas.iter().map(|s| s.as_str()).collect();
+        self.expanded_schemas
+            .retain(|s| valid.contains(s.as_str()));
+        self.collapsed_sidebar_groups.retain(|key| {
+            key.split('\u{1f}')
+                .next()
+                .is_some_and(|sch| valid.contains(sch))
+        });
+        self.schema_objects
+            .retain(|s, _| valid.contains(s.as_str()) && refreshed.contains(s));
+        self.search_matches
+            .retain(|s, _| valid.contains(s.as_str()));
+        self.schema_load_seqs
+            .retain(|s, _| valid.contains(s.as_str()));
+    }
+
+    /// Bump all tracked per-schema load counters so any in-flight single-schema
+    /// expand/refresh request is discarded once a full refresh or DB switch starts.
+    pub fn invalidate_all_schema_loads(&mut self) {
+        for seq in self.schema_load_seqs.values_mut() {
+            *seq = seq.wrapping_add(1);
+        }
+    }
+
+    pub fn find_object(&self, schema: &str, name: &str) -> Option<&DatabaseObject> {
+        self.objects_in_schema(schema)
+            .iter()
+            .find(|o| o.name == name)
+            .or_else(|| {
+                self.search_matches
+                    .get(schema)
+                    .and_then(|v| v.iter().find(|o| o.name == name))
+            })
+    }
+
+    fn objects_for_lookup(&self, schema: &str) -> &[DatabaseObject] {
+        self.objects_in_schema(schema)
+    }
+
+    /// Like find_object, but restricted to one object kind.
+    pub fn find_object_of_kind(
+        &self,
+        schema: &str,
+        name: &str,
+        kind: ObjectKind,
+    ) -> Option<&DatabaseObject> {
+        self.objects_for_lookup(schema)
+            .iter()
+            .find(|o| o.name == name && o.kind == kind)
+            .or_else(|| {
+                self.search_matches
+                    .get(schema)
+                    .and_then(|v| v.iter().find(|o| o.name == name && o.kind == kind))
+            })
+    }
+
+    /// Kind to record when name is selected in schema without an explicit
+    /// kind (reload, create, rename, duplicate). Returns None when the name is
+    /// shared by objects of different kinds.
+    pub fn infer_object_kind(&self, schema: &str, name: &str) -> Option<ObjectKind> {
+        let mut found: Option<ObjectKind> = None;
+        let iter = self
+            .objects_for_lookup(schema)
+            .iter()
+            .chain(self.search_matches.get(schema).into_iter().flat_map(|v| v.iter()));
+        for o in iter.filter(|o| o.name == name) {
+            match found {
+                None => found = Some(o.kind),
+                Some(k) if k == o.kind => {}
+                Some(_) => return None,
+            }
+        }
+        found
+    }
+
+    /// Resolve the unambiguous `ObjectKind` for `(schema, name)`.
+    pub fn resolved_object_kind(&self, schema: &str, name: &str) -> Option<ObjectKind> {
+        if self.object_schema() == schema && self.selected_table.as_deref() == Some(name) {
+            if let Some(kind) = self.selected_kind {
+                return Some(kind);
+            }
+        }
+        self.infer_object_kind(schema, name)
+    }
+
+    /// Kind of name when it is the currently selected object, if known.
+    pub fn selected_kind_for(&self, name: &str) -> Option<ObjectKind> {
+        if self.selected_table.as_deref() == Some(name) {
+            self.selected_kind
+        } else {
+            None
+        }
+    }
+
+    /// Canonical `ObjectRef` for the currently selected sidebar object, when its kind is known.
+    pub fn selected_object_ref(&self) -> Option<ObjectRef> {
+        let name = self.selected_table.as_ref()?;
+        let schema = self.object_schema();
+        let kind = self.resolved_object_kind(schema, name)?;
+        Some(ObjectRef {
+            database: self.current_db.clone(),
+            schema: schema.to_string(),
+            name: name.clone(),
+            kind,
+        })
+    }
+
+    pub fn can_perform(
+        &self,
+        schema: &str,
+        name: &str,
+        explicit_kind: Option<ObjectKind>,
+        action: ObjectAction,
+    ) -> bool {
+        let kind = explicit_kind.or_else(|| self.resolved_object_kind(schema, name));
+        object_allows(self.info.engine, kind, action)
+    }
+
+    pub fn can_perform_on_selected(&self, action: ObjectAction) -> bool {
+        let Some(name) = self.selected_table.as_deref() else {
+            return false;
+        };
+        let schema = self.object_schema();
+        self.can_perform(schema, name, self.selected_kind, action)
+    }
+
+    /// Whether the sidebar row (schema, name, kind) is the selected object.
+    pub fn is_sidebar_row_selected(&self, schema: &str, name: &str, kind: ObjectKind) -> bool {
+        let inferred = if self.selected_kind.is_none() {
+            self.infer_object_kind(schema, name)
+        } else {
+            None
+        };
+        sidebar_row_matches_selection(
+            self.object_schema(),
+            self.selected_table.as_deref(),
+            self.selected_kind,
+            inferred,
+            schema,
+            name,
+            kind,
+        )
+    }
+
+    pub fn selected_object(&self) -> Option<&DatabaseObject> {
+        let name = self.selected_table.as_deref()?;
+        let schema = self.object_schema();
+        if let Some(kind) = self.selected_kind {
+            if let Some(obj) = self.find_object_of_kind(schema, name, kind) {
+                return Some(obj);
+            }
+        }
+        self.find_object(schema, name)
+    }
+
+    pub fn is_selected_routine(&self) -> bool {
+        let kind = self
+            .selected_kind
+            .or_else(|| self.selected_object().map(|o| o.kind));
+        matches!(
+            kind,
+            Some(ace_driver::meta::ObjectKind::Function | ace_driver::meta::ObjectKind::Procedure)
         )
     }
 }
@@ -384,8 +716,16 @@ pub struct PendingQueryDelete {
 pub enum ConfirmAction {
     DeleteFavorite(Uuid),
     DropDatabase(String),
-    DropTable(String),
-    TruncateTable(String),
+    DropTable {
+        schema: String,
+        table: String,
+        kind: ObjectKind,
+    },
+    TruncateTable {
+        schema: String,
+        table: String,
+        kind: ObjectKind,
+    },
     DropColumn {
         table: String,
         column: String,
@@ -557,11 +897,15 @@ pub enum ModalState {
         comment: Entity<InputState>,
     },
     RenameTable {
+        schema: String,
         old_name: String,
+        kind: ObjectKind,
         new_name: Entity<InputState>,
     },
     DuplicateTable {
+        schema: String,
         old_name: String,
+        kind: ObjectKind,
         new_name: Entity<InputState>,
         copy_content: bool,
     },
@@ -668,7 +1012,194 @@ pub fn sorted_variables(map: HashMap<String, String>) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LoadingScope, LoadingTracker};
+    use super::{
+        object_allows, sidebar_row_matches_selection, LoadingScope, LoadingTracker, ObjectAction,
+    };
+    use ace_core::EngineKind;
+    use ace_driver::meta::ObjectKind;
+
+    #[test]
+    fn object_permission_matrix_enforces_kind_boundaries() {
+        let all_engines = [
+            EngineKind::Mysql,
+            EngineKind::MariaDb,
+            EngineKind::Postgres,
+            EngineKind::Kingbase,
+            EngineKind::Sqlite,
+        ];
+        let all_actions = [
+            ObjectAction::BrowseData,
+            ObjectAction::EditData,
+            ObjectAction::Truncate,
+            ObjectAction::EditStructure,
+            ObjectAction::Rename,
+            ObjectAction::Duplicate,
+            ObjectAction::Sync,
+            ObjectAction::Export,
+            ObjectAction::Drop,
+        ];
+
+        // Table allows everything across all engines
+        for engine in all_engines {
+            for action in all_actions {
+                assert!(
+                    object_allows(engine, Some(ObjectKind::Table), action),
+                    "{engine:?} {action:?}"
+                );
+            }
+        }
+
+        // Views allow browse, export, drop on all engines, and rename on non-SQLite engines
+        for engine in all_engines {
+            assert!(object_allows(engine, Some(ObjectKind::View), ObjectAction::BrowseData));
+            assert!(object_allows(engine, Some(ObjectKind::View), ObjectAction::Export));
+            assert!(object_allows(engine, Some(ObjectKind::View), ObjectAction::Drop));
+            assert_eq!(
+                object_allows(engine, Some(ObjectKind::View), ObjectAction::Rename),
+                engine != EngineKind::Sqlite,
+                "{engine:?}"
+            );
+            assert!(!object_allows(engine, Some(ObjectKind::View), ObjectAction::EditData));
+            assert!(!object_allows(engine, Some(ObjectKind::View), ObjectAction::Truncate));
+            assert!(!object_allows(engine, Some(ObjectKind::View), ObjectAction::EditStructure));
+            assert!(!object_allows(engine, Some(ObjectKind::View), ObjectAction::Duplicate));
+            assert!(!object_allows(engine, Some(ObjectKind::View), ObjectAction::Sync));
+        }
+
+        // Materialized views allow rename on Postgres/Kingbase only
+        for engine in all_engines {
+            assert!(object_allows(
+                engine,
+                Some(ObjectKind::MaterializedView),
+                ObjectAction::BrowseData
+            ));
+            assert!(object_allows(
+                engine,
+                Some(ObjectKind::MaterializedView),
+                ObjectAction::Export
+            ));
+            assert!(object_allows(
+                engine,
+                Some(ObjectKind::MaterializedView),
+                ObjectAction::Drop
+            ));
+            assert_eq!(
+                object_allows(
+                    engine,
+                    Some(ObjectKind::MaterializedView),
+                    ObjectAction::Rename
+                ),
+                engine.is_postgres_family(),
+                "{engine:?}"
+            );
+            assert!(!object_allows(
+                engine,
+                Some(ObjectKind::MaterializedView),
+                ObjectAction::EditData
+            ));
+            assert!(!object_allows(
+                engine,
+                Some(ObjectKind::MaterializedView),
+                ObjectAction::Truncate
+            ));
+            assert!(!object_allows(
+                engine,
+                Some(ObjectKind::MaterializedView),
+                ObjectAction::EditStructure
+            ));
+            assert!(!object_allows(
+                engine,
+                Some(ObjectKind::MaterializedView),
+                ObjectAction::Duplicate
+            ));
+            assert!(!object_allows(
+                engine,
+                Some(ObjectKind::MaterializedView),
+                ObjectAction::Sync
+            ));
+        }
+
+        // Routines and unknown kinds reject every action (no fallback to DROP TABLE)
+        for engine in all_engines {
+            for kind in [
+                Some(ObjectKind::Function),
+                Some(ObjectKind::Procedure),
+                Some(ObjectKind::Trigger),
+                Some(ObjectKind::Event),
+                None,
+            ] {
+                for action in all_actions {
+                    assert!(
+                        !object_allows(engine, kind, action),
+                        "expected {engine:?} {kind:?} to reject {action:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_selection_does_not_highlight_ambiguous_unknown_kind() {
+        // Explicit kind matches only that kind
+        assert!(sidebar_row_matches_selection(
+            "public",
+            Some("sys_stat_statements"),
+            Some(ObjectKind::Function),
+            None,
+            "public",
+            "sys_stat_statements",
+            ObjectKind::Function,
+        ));
+        assert!(!sidebar_row_matches_selection(
+            "public",
+            Some("sys_stat_statements"),
+            Some(ObjectKind::Function),
+            None,
+            "public",
+            "sys_stat_statements",
+            ObjectKind::View,
+        ));
+
+        // Unknown kind with ambiguous inference (None) must NOT match any row
+        assert!(!sidebar_row_matches_selection(
+            "public",
+            Some("sys_stat_statements"),
+            None,
+            None,
+            "public",
+            "sys_stat_statements",
+            ObjectKind::View,
+        ));
+        assert!(!sidebar_row_matches_selection(
+            "public",
+            Some("sys_stat_statements"),
+            None,
+            None,
+            "public",
+            "sys_stat_statements",
+            ObjectKind::Function,
+        ));
+
+        // Unknown kind with unambiguous inference highlights only the inferred kind
+        assert!(sidebar_row_matches_selection(
+            "public",
+            Some("users"),
+            None,
+            Some(ObjectKind::Table),
+            "public",
+            "users",
+            ObjectKind::Table,
+        ));
+        assert!(!sidebar_row_matches_selection(
+            "public",
+            Some("users"),
+            None,
+            Some(ObjectKind::Table),
+            "public",
+            "users",
+            ObjectKind::View,
+        ));
+    }
 
     #[test]
     fn loading_tracker_handles_overlapping_scopes() {

@@ -101,6 +101,7 @@ pub async fn run_shell(url: &str) -> anyhow::Result<()> {
                 let kind = match o.kind {
                     ObjectKind::Table => "T",
                     ObjectKind::View => "V",
+                    ObjectKind::MaterializedView => "M",
                     ObjectKind::Procedure => "P",
                     ObjectKind::Function => "F",
                     ObjectKind::Trigger => "R",

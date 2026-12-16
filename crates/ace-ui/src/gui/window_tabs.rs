@@ -3,12 +3,15 @@
 
 use crate::views::MainViewTab;
 use ace_core::ConnectionInfo;
+use ace_driver::meta::ObjectKind;
 
 /// Session bits copied when duplicating a connected connection tab.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DuplicateTabSnapshot {
     pub info: ConnectionInfo,
+    pub selected_schema: Option<String>,
     pub selected_table: Option<String>,
+    pub selected_kind: Option<ObjectKind>,
     pub main_tab: MainViewTab,
     pub query_sql: String,
 }
@@ -20,7 +23,9 @@ pub struct DuplicateTabSnapshot {
 pub fn snapshot_for_duplicate(
     info: &ConnectionInfo,
     current_db: &str,
+    selected_schema: Option<String>,
     selected_table: Option<String>,
+    selected_kind: Option<ObjectKind>,
     main_tab: MainViewTab,
     query_sql: String,
 ) -> DuplicateTabSnapshot {
@@ -32,7 +37,9 @@ pub fn snapshot_for_duplicate(
     }
     DuplicateTabSnapshot {
         info,
+        selected_schema,
         selected_table,
+        selected_kind,
         main_tab,
         query_sql,
     }
@@ -91,6 +98,7 @@ mod tests {
     };
     use crate::views::MainViewTab;
     use ace_core::ConnectionInfo;
+    use ace_driver::meta::ObjectKind;
 
     #[test]
     fn close_last_tab_is_rejected() {
@@ -140,14 +148,18 @@ mod tests {
         let snap = snapshot_for_duplicate(
             &info,
             "school",
+            Some("school".into()),
             Some("tbl_student".into()),
+            Some(ObjectKind::Table),
             MainViewTab::CustomQuery,
             "SELECT 1".into(),
         );
         assert_eq!(snap.info.database.as_deref(), Some("school"));
         assert_eq!(snap.info.host, "127.0.0.1");
         assert_eq!(snap.info.password.as_deref(), Some("secret"));
+        assert_eq!(snap.selected_schema.as_deref(), Some("school"));
         assert_eq!(snap.selected_table.as_deref(), Some("tbl_student"));
+        assert_eq!(snap.selected_kind, Some(ObjectKind::Table));
         assert_eq!(snap.main_tab, MainViewTab::CustomQuery);
         assert_eq!(snap.query_sql, "SELECT 1");
         // Source connection details must not be mutated.
@@ -158,8 +170,33 @@ mod tests {
     fn duplicate_snapshot_keeps_original_database_when_none_selected() {
         let mut info = ConnectionInfo::default();
         info.database = Some("app".into());
-        let snap = snapshot_for_duplicate(&info, "", None, MainViewTab::Content, String::new());
+        let snap = snapshot_for_duplicate(
+            &info,
+            "",
+            None,
+            None,
+            None,
+            MainViewTab::Content,
+            String::new(),
+        );
         assert_eq!(snap.info.database.as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn duplicate_snapshot_preserves_schema_and_routine_kind() {
+        let info = ConnectionInfo::default();
+        let snap = snapshot_for_duplicate(
+            &info,
+            "appdb",
+            Some("pg_catalog".into()),
+            Some("sys_stat_statements".into()),
+            Some(ObjectKind::Function),
+            MainViewTab::Content,
+            String::new(),
+        );
+        assert_eq!(snap.selected_schema.as_deref(), Some("pg_catalog"));
+        assert_eq!(snap.selected_table.as_deref(), Some("sys_stat_statements"));
+        assert_eq!(snap.selected_kind, Some(ObjectKind::Function));
     }
 
     #[test]

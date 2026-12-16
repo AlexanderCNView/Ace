@@ -28,7 +28,24 @@ pub trait Connection: Send + Sync {
     async fn use_database(&self, name: &str) -> AceResult<()>;
     async fn current_database(&self) -> AceResult<Option<String>>;
 
+    /// List schemas in the current database.
+    ///
+    /// PostgreSQL/Kingbase return namespace names. MySQL/MariaDB/SQLite default
+    /// to an empty list because their sidebar has no schema layer.
+    async fn list_schemas(&self) -> AceResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     async fn list_objects(&self, database: &str) -> AceResult<Vec<DatabaseObject>>;
+
+    /// Search objects across all schemas matching `query` (case-insensitive substring).
+    ///
+    /// Used by multi-schema sidebars (PostgreSQL / Kingbase) to discover objects
+    /// inside collapsed schemas that have not been expanded yet.
+    async fn search_objects(&self, _query: &str) -> AceResult<Vec<(String, DatabaseObject)>> {
+        Ok(Vec::new())
+    }
+
     async fn table_meta(&self, database: &str, table: &str) -> AceResult<TableMeta>;
     async fn list_indexes(&self, database: &str, table: &str) -> AceResult<Vec<IndexMeta>>;
     async fn list_foreign_keys(

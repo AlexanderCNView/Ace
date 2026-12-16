@@ -193,7 +193,9 @@ impl AceApp {
                 )
             }
 
-            ModalState::RenameTable { old_name, new_name } => modal_shell(
+            ModalState::RenameTable {
+                old_name, new_name, ..
+            } => modal_shell(
                 tf(Msg::RenameTableTitle, &[("old", old_name)]),
                 px(400.),
                 p,
@@ -230,6 +232,7 @@ impl AceApp {
                 old_name,
                 new_name,
                 copy_content,
+                ..
             } => {
                 let copy_content = *copy_content;
                 modal_shell(

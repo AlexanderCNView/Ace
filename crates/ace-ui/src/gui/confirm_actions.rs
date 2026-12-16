@@ -116,29 +116,47 @@ impl AceApp {
                 })
                 .detach();
             }
-            ConfirmAction::DropTable(table) => {
+            ConfirmAction::DropTable {
+                schema,
+                table,
+                kind,
+            } => {
+                let engine = match self.active_tab().session.as_ref() {
+                    Some(s) => s.info.engine,
+                    None => return,
+                };
+                if !crate::gui::state::object_allows(
+                    engine,
+                    Some(kind),
+                    crate::gui::state::ObjectAction::Drop,
+                ) {
+                    self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+                    return;
+                }
                 let tab_id = self.active_tab().id;
                 let Some(s) = self.active_tab_mut().session.as_mut() else {
                     return;
                 };
-                let is_view = s
-                    .objects
-                    .iter()
-                    .any(|o| o.name == table && o.kind == ace_driver::meta::ObjectKind::View);
-                let sql = if is_view {
-                    format!(
+                let sql = match kind {
+                    ace_driver::meta::ObjectKind::Table => {
+                        ace_sql::drop_table_sql(s.info.engine, &schema, &table)
+                    }
+                    ace_driver::meta::ObjectKind::View => format!(
                         "DROP VIEW {}",
-                        ace_sql::qualify(s.info.engine, s.object_schema(), &table)
-                    )
-                } else {
-                    ace_sql::drop_table_sql(s.info.engine, s.object_schema(), &table)
+                        ace_sql::qualify(s.info.engine, &schema, &table)
+                    ),
+                    ace_driver::meta::ObjectKind::MaterializedView => format!(
+                        "DROP MATERIALIZED VIEW {}",
+                        ace_sql::qualify(s.info.engine, &schema, &table)
+                    ),
+                    _ => return,
                 };
-                let db = s.object_schema().to_string();
                 let conn = s.conn.clone();
                 s.loading
                     .begin(LoadingScope::Objects, t_str(Msg::DroppingTable));
                 cx.notify();
 
+                let schema_for_cb = schema.clone();
                 cx.spawn_in(window, async move |this, cx| {
                     let res = tokio_rt()
                         .spawn(async move { exec_single_sql(&conn, &sql).await })
@@ -150,8 +168,15 @@ impl AceApp {
                             s.loading.end(LoadingScope::Objects);
                             match res {
                                 Ok(_) => {
-                                    s.selected_table = None;
-                                    s.table_meta = None;
+                                    if s.object_schema() == schema_for_cb
+                                        && s.selected_table.as_deref() == Some(table.as_str())
+                                        && s.selected_kind.is_none_or(|k| k == kind)
+                                    {
+                                        s.selected_table = None;
+                                        s.selected_kind = None;
+                                        s.table_meta = None;
+                                        s.triggers.clear();
+                                    }
                                     s.status = tf(Msg::DroppedTable, &[("table", &table)]);
                                     dropped = true;
                                 }
@@ -166,8 +191,8 @@ impl AceApp {
                             }
                         }
                         if dropped {
-                            this.unpin_table_if_pinned(&db, &table);
-                            this.refresh_current_database_objects(window, cx);
+                            this.unpin_table_if_pinned(&schema_for_cb, &table);
+                            this.refresh_schema_objects(schema_for_cb, window, cx);
                         }
                         cx.notify();
                     })
@@ -175,11 +200,27 @@ impl AceApp {
                 })
                 .detach();
             }
-            ConfirmAction::TruncateTable(table) => {
+            ConfirmAction::TruncateTable {
+                schema,
+                table,
+                kind,
+            } => {
+                let engine = match self.active_tab().session.as_ref() {
+                    Some(s) => s.info.engine,
+                    None => return,
+                };
+                if !crate::gui::state::object_allows(
+                    engine,
+                    Some(kind),
+                    crate::gui::state::ObjectAction::Truncate,
+                ) {
+                    self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+                    return;
+                }
                 let Some(s) = self.active_tab().session.as_ref() else {
                     return;
                 };
-                let sql = ace_sql::truncate_table_sql(s.info.engine, s.object_schema(), &table);
+                let sql = ace_sql::truncate_table_sql(s.info.engine, &schema, &table);
                 self.exec_and_reload_content(sql, t_str(Msg::TableTruncated), window, cx);
             }
             ConfirmAction::DropColumn { table, column } => {

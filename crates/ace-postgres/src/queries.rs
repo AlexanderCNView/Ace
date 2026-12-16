@@ -9,6 +9,18 @@
 /// Schema used when the session has not selected a different one.
 pub const DEFAULT_SCHEMA: &str = "public";
 
+/// Lists all non-toast/temp schemas (namespaces) in the current database.
+///
+/// System schemas such as sys, sys_catalog, and pg_catalog are included on
+/// purpose so Ace matches Navicat's default tree, while internal toast/temp
+/// namespaces are excluded to stay consistent with cross-schema search.
+pub const LIST_SCHEMAS_SQL: &str = "\
+SELECT n.nspname::text \
+FROM pg_catalog.pg_namespace n \
+WHERE n.nspname NOT LIKE 'pg_toast%' \
+  AND n.nspname NOT LIKE 'pg_temp_%' \
+ORDER BY 1";
+
 /// Lists tables and views in a single schema (`$1`).
 pub const LIST_OBJECTS_SQL: &str = "\
 SELECT c.relname::text, \
@@ -23,6 +35,61 @@ WHERE n.nspname = $1 \
   AND c.relkind IN ('r', 'p', 'v', 'm') \
   AND NOT c.relispartition \
 ORDER BY 1";
+
+/// Lists functions and procedures in schema $1.
+///
+/// prokind is PostgreSQL 11+ / KingbaseES V008R6-compatible. Overloaded
+/// names are collapsed with DISTINCT so the sidebar shows one entry per name.
+pub const LIST_ROUTINES_SQL: &str = "\
+SELECT DISTINCT p.proname::text, \
+CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END \
+FROM pg_catalog.pg_proc p \
+JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+WHERE n.nspname = $1 \
+  AND p.prokind IN ('f', 'p') \
+ORDER BY 1";
+
+/// Searches tables and views across all non-toast/temp schemas (`$1` is an ILIKE pattern).
+///
+/// User schemas sort before system schemas so `LIMIT 200` does not crowd out user objects.
+pub const SEARCH_OBJECTS_SQL: &str = "\
+SELECT nspname, relname, kind FROM ( \
+  SELECT n.nspname::text AS nspname, c.relname::text AS relname, \
+  CASE c.relkind \
+    WHEN 'v' THEN 'VIEW' \
+    WHEN 'm' THEN 'MATERIALIZED VIEW' \
+    ELSE 'BASE TABLE' \
+  END AS kind, \
+  CASE WHEN n.nspname IN ('pg_catalog', 'information_schema', 'sys', 'sys_catalog') THEN 1 ELSE 0 END AS is_sys \
+  FROM pg_catalog.pg_class c \
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+  WHERE n.nspname NOT LIKE 'pg_toast%' \
+    AND n.nspname NOT LIKE 'pg_temp_%' \
+    AND c.relkind IN ('r', 'p', 'v', 'm') \
+    AND NOT c.relispartition \
+    AND c.relname ILIKE $1 \
+) s \
+ORDER BY is_sys, nspname, relname \
+LIMIT 200";
+
+/// Searches functions and procedures across all non-toast/temp schemas (`$1` is an ILIKE pattern).
+///
+/// Matches the same schema scope as `LIST_SCHEMAS_SQL` and `SEARCH_OBJECTS_SQL`,
+/// ranking user schemas ahead of system schemas so `LIMIT 100` prefers user routines.
+pub const SEARCH_ROUTINES_SQL: &str = "\
+SELECT nspname, proname, kind FROM ( \
+  SELECT DISTINCT n.nspname::text AS nspname, p.proname::text AS proname, \
+  CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END AS kind, \
+  CASE WHEN n.nspname IN ('pg_catalog', 'information_schema', 'sys', 'sys_catalog') THEN 1 ELSE 0 END AS is_sys \
+  FROM pg_catalog.pg_proc p \
+  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+  WHERE n.nspname NOT LIKE 'pg_toast%' \
+    AND n.nspname NOT LIKE 'pg_temp_%' \
+    AND p.prokind IN ('f', 'p') \
+    AND p.proname ILIKE $1 \
+) s \
+ORDER BY is_sys, nspname, proname \
+LIMIT 100";
 
 /// Describes columns of a table or view in schema `$1` named `$2`.
 pub const TABLE_COLUMNS_SQL: &str = "\
@@ -99,15 +166,29 @@ mod tests {
 
     #[test]
     fn catalog_queries_use_pg_catalog_and_bind_schema() {
-        for sql in [LIST_OBJECTS_SQL, TABLE_COLUMNS_SQL, TABLE_KEY_CONSTRAINTS_SQL] {
+        for sql in [LIST_OBJECTS_SQL, LIST_ROUTINES_SQL, TABLE_COLUMNS_SQL, TABLE_KEY_CONSTRAINTS_SQL] {
             assert!(sql.contains("n.nspname = $1"));
             assert!(sql.contains("pg_catalog."));
             assert!(!sql.contains("information_schema."));
             assert!(!sql.contains("datname"));
             assert!(!sql.contains("current_database"));
         }
+        assert!(LIST_SCHEMAS_SQL.contains("pg_catalog.pg_namespace"));
+        assert!(LIST_SCHEMAS_SQL.contains("nspname"));
+        assert!(LIST_SCHEMAS_SQL.contains("NOT LIKE 'pg_toast%'"));
+        assert!(LIST_SCHEMAS_SQL.contains("NOT LIKE 'pg_temp_%'"));
         assert!(TABLE_COLUMNS_SQL.contains("r.relname = $2"));
         assert!(TABLE_KEY_CONSTRAINTS_SQL.contains("r.relname = $2"));
+        assert!(SEARCH_OBJECTS_SQL.contains("pg_catalog.pg_class"));
+        assert!(SEARCH_OBJECTS_SQL.contains("ILIKE $1"));
+        assert!(SEARCH_OBJECTS_SQL.contains("NOT LIKE 'pg_toast%'"));
+        assert!(SEARCH_OBJECTS_SQL.contains("NOT LIKE 'pg_temp_%'"));
+        assert!(SEARCH_ROUTINES_SQL.contains("pg_catalog.pg_proc"));
+        assert!(SEARCH_ROUTINES_SQL.contains("ILIKE $1"));
+        assert!(SEARCH_ROUTINES_SQL.contains("NOT LIKE 'pg_toast%'"));
+        assert!(SEARCH_ROUTINES_SQL.contains("NOT LIKE 'pg_temp_%'"));
+        assert!(!SEARCH_ROUTINES_SQL.contains("NOT IN"));
+        assert!(SEARCH_ROUTINES_SQL.contains("ORDER BY is_sys"));
         assert_eq!(DEFAULT_SCHEMA, "public");
     }
 

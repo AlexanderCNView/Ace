@@ -15,7 +15,8 @@ use crate::gui::runtime::{
 use ace_driver::query::CancelToken;
 use crate::gui::state::{
     FieldEditorState, GeometryEditFormat, HexEditSubMode, JsonViewMode, LoadingScope, ModalState,
-    PendingQueryDelete, RowDeleteTarget, RowEditorField, RowEditorModalState, WorkspaceSession,
+    ObjectAction, PendingQueryDelete, RowDeleteTarget, RowEditorField, RowEditorModalState,
+    WorkspaceSession,
 };
 use crate::i18n::{filter_op_by_label, is_custom_where, t, t_str, tf, Msg};
 use crate::views::MainViewTab;
@@ -49,11 +50,18 @@ impl AceApp {
         let Some(s) = self.active_tab_mut().session.as_mut() else {
             return;
         };
+        if !s.can_perform_on_selected(ObjectAction::BrowseData) {
+            return;
+        }
         let Some(table) = s.selected_table.clone() else {
             return;
         };
         let conn = s.conn.clone();
+        let expected_conn_id = conn.id();
         let db = s.object_schema().to_string();
+        let expected_schema = db.clone();
+        let expected_table = table.clone();
+        let expected_kind = s.selected_kind;
         let offset = if page_size == 0 || page_size != s.page_size {
             0
         } else {
@@ -67,6 +75,9 @@ impl AceApp {
         let sort_desc = s.sort_desc;
         s.table_load_seq = s.table_load_seq.wrapping_add(1);
         let seq = s.table_load_seq;
+        if let Some(prev) = s.active_cancel.take() {
+            prev.cancel();
+        }
         let cancel = CancelToken::new();
         s.active_cancel = Some(cancel.child());
         s.loading
@@ -95,11 +106,16 @@ impl AceApp {
             this.update_in(cx, |this, _window, cx| {
                 if let Some(s) = this.session_by_tab_mut(tab_id) {
                     s.loading.end(LoadingScope::Content);
-                    s.active_cancel = None;
-                    if s.table_load_seq != seq {
+                    if s.conn.id() != expected_conn_id
+                        || s.table_load_seq != seq
+                        || s.object_schema() != expected_schema
+                        || s.selected_table.as_deref() != Some(expected_table.as_str())
+                        || s.selected_kind != expected_kind
+                    {
                         cx.notify();
                         return;
                     }
+                    s.active_cancel = None;
                     s.page_offset = offset;
                     match res {
                         Ok(page) => {
@@ -436,6 +452,10 @@ impl AceApp {
         let Some(s) = self.active_tab().session.as_ref() else {
             return;
         };
+        if !s.can_perform_on_selected(ObjectAction::EditData) {
+            self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+            return;
+        }
         let Some(table) = s.selected_table.clone() else {
             return;
         };
@@ -1405,6 +1425,9 @@ impl AceApp {
     ) {
         let Some((table, row_indexes, page_offset, col_specs)) =
             self.active_tab().session.as_ref().and_then(|s| {
+                if !s.can_perform_on_selected(ObjectAction::EditData) {
+                    return None;
+                }
                 let table = s.selected_table.clone()?;
                 let mut rows = s
                     .content_table
@@ -1822,6 +1845,10 @@ impl AceApp {
         let Some(s) = self.active_tab().session.as_ref() else {
             return;
         };
+        if !s.can_perform_on_selected(ObjectAction::EditData) {
+            self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+            return;
+        }
         let Some(table) = s.selected_table.clone() else {
             return;
         };
@@ -1912,6 +1939,10 @@ impl AceApp {
         let Some(s) = self.active_tab().session.as_ref() else {
             return;
         };
+        if !s.can_perform_on_selected(ObjectAction::EditData) {
+            self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+            return;
+        }
         let Some(table) = s.selected_table.clone() else {
             return;
         };
@@ -2038,6 +2069,10 @@ impl AceApp {
         let Some(s) = self.active_tab().session.as_ref() else {
             return;
         };
+        if !s.can_perform_on_selected(ObjectAction::EditData) {
+            self.set_session_status(t_str(Msg::UnsupportedObjectOperation), cx);
+            return;
+        }
         let Some(table) = s.selected_table.clone() else {
             return;
         };
@@ -2051,7 +2086,7 @@ impl AceApp {
         };
         let dialect = s.conn.dialect();
         let current_db = s.object_schema().to_string();
-        let object_is_view = Self::object_is_view(s, &table);
+        let object_is_view = Self::object_is_view(s, &current_db, &table);
         let meta = Self::query_edit_table_meta(s, &current_db, &table).cloned();
         let source_sql = {
             let db = if current_db.is_empty() {
