@@ -264,7 +264,7 @@ pub struct SyncState {
 
     scope: SyncScope,
     data_policy: DataPolicy,
-    /// 数据写入每表一个事务，出错整表回滚；否则按批提交。
+    /// When set, each table is one write transaction and rolls back as a whole on error; otherwise commits per batch.
     use_transaction: bool,
     tables: Vec<(String, bool)>,
     loading_tables: bool,

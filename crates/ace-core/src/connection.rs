@@ -227,7 +227,7 @@ pub struct ConnectionInfo {
     pub user: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
-    /// Oracle 连接时保存服务名。
+    /// Service name kept for Oracle connections.
     pub database: Option<String>,
     /// PostgreSQL / Kingbase `search_path` (JDBC `currentSchema`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

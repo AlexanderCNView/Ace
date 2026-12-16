@@ -67,8 +67,8 @@ impl Driver for OracleDriver {
     }
 }
 
-/// 原生会话。驱动在调用超时后可能自行断开，出错时探测到断开就丢弃，
-/// 下次使用时按原配置重连并恢复 CURRENT_SCHEMA；出错的那次调用不重试。
+/// Native session. The driver may disconnect after a call timeout; on error, drop the session if it is gone,
+/// and reconnect with the original settings while restoring CURRENT_SCHEMA on next use; the failed call is not retried.
 struct Session {
     config: Config,
     native: Option<NativeConnection>,
@@ -210,7 +210,7 @@ impl Connection for OracleConnection {
         let mut session = self.session.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let sql = OracleDialect.use_database_sql(&name);
-            // 先记下目标 schema：会话已断时重连直接进入新 schema，不会卡在恢复已失效的旧 schema 上。
+            // Remember the target schema first: if the session is already gone, reconnect straight into it instead of restoring a stale schema.
             let previous = session.schema.replace(name);
             let result =
                 session.run(|connection| connection.execute(&sql, &[]).map_err(query_error));
@@ -352,13 +352,13 @@ impl Connection for OracleConnection {
 
 type ConnectionGuard = OwnedMutexGuard<Session>;
 
-/// 事务期间独占连接；未结束即被丢弃时，锁随回滚交给阻塞线程，回滚完才释放。
+/// Owns the connection for the transaction; if dropped unfinished, the lock moves with rollback onto a blocking thread and is released after rollback.
 struct OracleBatchWriter {
     transaction: Option<Transaction>,
     locked: BTreeSet<(String, String)>,
 }
 
-/// 未结束的事务。只在阻塞线程上丢弃，丢弃即回滚，线程 panic 或调用方放弃等待时也不会留下未提交的写入。
+/// An unfinished transaction. Dropped only on a blocking thread, which rolls back so panics or abandoned waiters leave no uncommitted writes.
 struct Transaction(Option<ConnectionGuard>);
 
 impl Transaction {
@@ -382,7 +382,7 @@ impl Drop for Transaction {
     }
 }
 
-/// 结束事务；失败时丢弃会话（结果未知），下次使用时重连。
+/// Finish the transaction; on failure drop the session (outcome unknown) and reconnect on next use.
 fn finish_oracle(guard: &mut ConnectionGuard, commit: bool) -> AceResult<()> {
     let connection = guard.native.as_ref().ok_or_else(closed)?;
     let result = if commit {
@@ -413,7 +413,7 @@ impl BatchWriter for OracleBatchWriter {
         let mut locked = std::mem::take(&mut self.locked);
         let statements = statements.to_vec();
         let (transaction, locked, result) = tokio::task::spawn_blocking(move || {
-            // 事务中途不重连：会话已丢失就报错，绝不在新会话里续写。
+            // Never reconnect mid-transaction: if the session is gone, fail instead of continuing writes on a new session.
             let result = match transaction.connection() {
                 Some(connection) => {
                     apply_oracle_statements(connection, &statements, &mut locked, &cancel)
@@ -422,7 +422,7 @@ impl BatchWriter for OracleBatchWriter {
             };
             match result {
                 Ok(()) => (Some(transaction), locked, Ok(())),
-                // 回滚失败时保留原始错误，并标记结果未知。
+                // Keep the original error if rollback fails, and mark the outcome unknown.
                 Err((statement_index, error)) => {
                     let outcome_unknown = transaction.finish(false).is_err();
                     let error = BatchError {
@@ -441,7 +441,7 @@ impl BatchWriter for OracleBatchWriter {
         result
     }
 
-    /// Oracle 的事务随下一条 DML 自动开始；表锁随提交释放，下一批重新加锁。
+    /// Oracle starts a transaction with the next DML; table locks release on commit and are reacquired for the next batch.
     async fn checkpoint(&mut self) -> Result<(), BatchError> {
         let mut transaction = self.transaction.take().ok_or_else(BatchError::ended)?;
         let (transaction, result) = tokio::task::spawn_blocking(move || {
@@ -484,7 +484,7 @@ impl Drop for OracleBatchWriter {
     }
 }
 
-/// 每张表首次写入前加 NOWAIT 行排他锁；锁随事务结束释放。
+/// Take a NOWAIT exclusive row lock before the first write to each table; locks release when the transaction ends.
 fn apply_oracle_statements(
     connection: &NativeConnection,
     statements: &[BoundStatement],

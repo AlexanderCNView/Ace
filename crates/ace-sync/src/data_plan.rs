@@ -12,7 +12,7 @@ const BATCH_BYTES: usize = 4 * 1024 * 1024;
 const FRAME_HEADER: u64 = size_of::<u64>() as u64;
 const EXAMPLES: usize = 6;
 
-/// 写入类变更：插入与更新。目标独有的行只计数，从不删除。
+/// Write changes: inserts and updates. Target-only rows are counted and never deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum WriteKind {
     Insert,
@@ -21,22 +21,22 @@ pub(crate) enum WriteKind {
 
 #[derive(Debug, Default)]
 pub(crate) struct DataTableSummary {
-    /// insert / update / keep（目标独有）
+    /// insert / update / keep (target-only)
     pub counts: [usize; 3],
-    /// insert / update 中可生成语句的行数
+    /// Rows among insert/update for which a statement can be generated
     pub writable: [usize; 2],
     pub notes: BTreeSet<Note>,
     pub blocked: Option<Note>,
-    /// 供审阅的前几行差异
+    /// First few differing rows for review
     pub examples: Vec<String>,
-    /// insert / update 的首条语句
+    /// First insert/update statement sample
     pub samples: [Option<String>; 2],
-    /// 与源端相同的行数，整表比对完成后才有。
+    /// Rows identical to the source; available only after the full-table compare finishes.
     pub equal: Option<u64>,
 }
 
 impl DataTableSummary {
-    /// 本模式下要写入的行数：仅插入模式不含更新。
+    /// Rows to write in the current mode: insert-only mode excludes updates.
     pub fn writes(&self, mode: Mode) -> u64 {
         let [inserts, updates] = self.writable;
         (inserts + if mode == Mode::Merge { updates } else { 0 }) as u64
@@ -61,7 +61,7 @@ pub(crate) struct TableRange {
 pub(crate) struct DataOperation {
     pub kind: WriteKind,
     pub statement: Statement,
-    /// 出错时定位行用，如 `id = 2`。
+    /// Row locator used on error, e.g. `id = 2`.
     pub key: String,
 }
 

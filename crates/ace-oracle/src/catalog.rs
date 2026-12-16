@@ -27,7 +27,7 @@ pub(crate) fn session_identity(connection: &Connection) -> AceResult<SessionIden
 
 const BROWSABLE_OBJECTS: &str = "'TABLE', 'VIEW', 'MATERIALIZED VIEW', 'FUNCTION', 'PROCEDURE'";
 
-/// 只列业务用户：从 ALL_USERS 出发逐个用 EXISTS 探测，耗时不随全库对象数增长；当前 schema 始终保留。
+/// List application users only: probe ALL_USERS with EXISTS so cost does not grow with object count; always keep the current schema.
 pub(crate) fn schemas(connection: &Connection) -> AceResult<Vec<String>> {
     let sql = format!(
         "SELECT u.username FROM SYS.ALL_USERS u

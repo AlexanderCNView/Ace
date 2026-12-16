@@ -83,7 +83,7 @@ impl<'a> DigestScan<'a> {
             check_cancel(cancel)?;
             match (source.needs_page(), target.needs_page()) {
                 (true, true) => {
-                    // 等两侧查询都归还连接后再退出，以便回滚读快照。
+                    // Wait until both queries return their connections before exiting so the read snapshots can roll back.
                     let (left, right) =
                         tokio::join!(source.read_page(cancel), target.read_page(cancel));
                     left?;
@@ -237,7 +237,7 @@ impl<'a> Reader<'a> {
         let fields = table.columns.iter().enumerate().filter(|(index, _)| *index != key)
             .map(|(_, column)| {
                 let name = dialect.quote_ident(&column.name);
-                // 字节长度区分字段边界，单独编码 NULL，保留尾随空格与二进制值。
+                // Length-prefix fields, encode NULL separately, and preserve trailing spaces and binary values.
                 match column.kind {
                     DataKind::Text | DataKind::Bytes => {
                         format!("IFNULL(CONCAT(OCTET_LENGTH({name}), _binary ':', {name}), _binary 'n:')")

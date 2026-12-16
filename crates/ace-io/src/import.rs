@@ -286,7 +286,7 @@ fn append_csv_literal(sql: &mut String, engine: EngineKind, field: &str) {
         }
         sql.push_str("' AS TEXT)");
     } else {
-        // PostgreSQL 显式使用 E 字符串，避免 session 设置改变转义规则。
+        // Use PostgreSQL E-strings so session escape settings cannot change literal rules.
         sql.push_str("E'");
         for character in field.chars() {
             if matches!(character, '\\' | '\'') {

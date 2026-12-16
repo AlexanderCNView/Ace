@@ -91,7 +91,7 @@ enum WriterCommand {
     Finish(bool, oneshot::Sender<AceResult<()>>),
 }
 
-/// 事务期间由阻塞线程持有连接锁；写入器被丢弃时通道关闭，线程回滚后才释放锁。
+/// A blocking thread holds the connection lock for the transaction; dropping the writer closes the channel and the lock is released after rollback.
 struct SqliteBatchWriter {
     commands: Option<mpsc::Sender<WriterCommand>>,
 }
@@ -159,7 +159,7 @@ fn run_sqlite_writer(conn: &RuConnection, commands: mpsc::Receiver<WriterCommand
             WriterCommand::Apply(statements, cancel, reply) => {
                 let result = apply_sqlite_statements(conn, &statements, &cancel);
                 let failed = result.is_err();
-                // 回滚失败时保留原始错误，并标记结果未知。
+                // Keep the original error if rollback fails, and mark the outcome unknown.
                 let _ = reply.send(result.map_err(|(statement_index, error)| BatchError {
                     statement_index,
                     error,
@@ -700,7 +700,7 @@ impl Connection for SqliteConnection {
                 .map_err(|error| sqlite_query_error(error, &CancelToken::new()));
             let begun_ok = begun.is_ok();
             let _ = ready.send(begun);
-            // 调用方已放弃时发送端随之丢弃，worker 收不到命令会立即回滚。
+            // If the caller abandons the writer the sender is dropped and the worker rolls back as soon as it sees no more commands.
             if begun_ok {
                 run_sqlite_writer(&conn, receiver);
             }

@@ -2,7 +2,7 @@ use crate::Commit;
 use ace_core::AceError;
 use std::fmt;
 
-/// 给用户看的同步提示。UI 按变体翻译；`Display` 是英文原文，供测试和日志使用。
+/// User-facing sync note. The UI translates by variant; `Display` is the English source for tests and logs.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Note {
     TableMissing,
@@ -53,11 +53,11 @@ pub enum Note {
     SameEndpoint,
     TargetChanged,
     TargetSqlModeChanged,
-    /// Oracle 只读事务读不到几秒内刚建或刚改结构的表（ORA-01466）。
+    /// An Oracle read-only transaction cannot see a table whose structure changed moments ago (ORA-01466).
     TableJustChanged,
     TargetTableChanged(String),
     SelectRequiredChanges(String),
-    /// 驱动或元数据层给出的原文。
+    /// Verbatim text from the driver or metadata layer.
     Other(String),
 }
 
@@ -134,10 +134,10 @@ impl fmt::Display for Note {
     }
 }
 
-/// 写入中途失败后的事务结果。
+/// Transaction outcome after a mid-write failure.
 #[derive(Debug)]
 pub enum Outcome {
-    /// 失败发生在事务之外（结构语句、复验基线、推进序列）。
+    /// Failure outside a write transaction (structure SQL, baseline recheck, sequence advance).
     Stopped,
     RolledBack(Commit),
     NotApplied(Commit),
@@ -147,10 +147,10 @@ pub enum Outcome {
 
 #[derive(Debug)]
 pub struct ApplyFailure {
-    /// 失败前已提交的行数或结构语句数。
+    /// Rows or structure statements committed before the failure.
     pub applied: u64,
     pub table: String,
-    /// 出错行的键，只有确知是哪条语句时才有。
+    /// Key of the failing row, only when the statement index is known.
     pub key: Option<String>,
     pub outcome: Outcome,
     pub cause: Error,
@@ -172,7 +172,7 @@ impl Error {
 }
 
 impl From<AceError> for Error {
-    /// 驱动的 NotSupported 与同步自身的提示同属「不能同步」，比对时一律记为跳过原因。
+    /// Driver `NotSupported` and sync notes both mean "cannot sync"; during compare they are recorded as skip reasons.
     fn from(error: AceError) -> Self {
         match error {
             AceError::NotSupported(text) => Self::Note(Note::Other(text)),

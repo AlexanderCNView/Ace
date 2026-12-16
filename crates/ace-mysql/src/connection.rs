@@ -135,9 +135,9 @@ fn build_opts(info: &ConnectionInfo) -> AceResult<Opts> {
     }
 
     if info.use_compression {
-        // 仍协商压缩协议，服务端返回的结果照常压缩；客户端发送用级别 0 不压缩。
-        // mysql_common（至 0.38.2）的 compress() 在压缩结果比原数据大时会截断数据包，
-        // 服务端报 1157 后客户端永久等待（短多字节文本、二进制参数必现）。上游修复后可恢复 fast()。
+        // Still negotiate the compressed protocol so the server compresses responses; client sends at level 0 (uncompressed).
+        // mysql_common (through 0.38.2) truncates packets when compress() grows the payload,
+        // then the server returns 1157 and the client hangs forever (short multi-byte text / binary params). Restore fast() after the upstream fix.
         builder = builder.compression(mysql_async::Compression::none());
     }
 
@@ -231,8 +231,8 @@ async fn cancellable_mysql<T>(
                 sibling = Conn::new(opts) => sibling,
             };
             if let Ok(mut sibling) = sibling {
-                // 两个操作都结束后才归还原连接，避免中断后续查询；
-                // 以原查询的实际结果为准，避免已成功提交的操作被误报为取消。
+                // Wait for both sides to finish before returning the connection, so later queries are not interrupted;
+                // prefer the original query outcome so a completed write is not reported as Cancelled.
                 let (result, _) = tokio::join!(
                     &mut work,
                     sibling.query_drop(format!("KILL QUERY {connection_id}")),
@@ -470,7 +470,7 @@ impl Connection for MysqlConnection {
     }
     async fn begin_batch_writer(&self) -> AceResult<Box<dyn BatchWriter + '_>> {
         let mut conn = self.take_conn().await?;
-        // 失败时直接丢弃连接：回到连接池时的重置会结束事务。
+        // Drop the connection on failure: pool reset ends any leftover transaction.
         conn.query_drop("START TRANSACTION")
             .await
             .map_err(mysql_query_error)?;
@@ -654,9 +654,9 @@ fn mysql_params(values: &[Value]) -> AceResult<Params> {
     Ok(Params::Positional(values))
 }
 
-/// 写事务独占一个连接，结束后放回会话槽；未结束即被丢弃时连接回到连接池，归还时的重置会回滚事务。
-/// 未结束就被丢弃时连接直接回到连接池；池默认归还即重置（COM_RESET_CONNECTION，
-/// 老版本退化为 COM_CHANGE_USER），事务随之回滚。
+/// A write transaction owns one connection and returns it to the session slot when finished.
+/// Dropping an unfinished writer returns the connection to the pool; the pool resets on return (COM_RESET_CONNECTION,
+/// older servers fall back to COM_CHANGE_USER), which rolls the transaction back.
 struct MysqlBatchWriter<'a> {
     owner: &'a MysqlConnection,
     conn: Option<Conn>,
@@ -670,7 +670,7 @@ impl MysqlBatchWriter<'_> {
         self.conn.as_mut().ok_or_else(BatchError::ended)
     }
 
-    /// 结束事务并归还连接；失败时断开连接，结果未知。
+    /// Finish the transaction and return the connection; on failure disconnect and treat the outcome as unknown.
     async fn finish(&mut self, sql: &str) -> Result<(), AceError> {
         let Some(mut conn) = self.conn.take() else {
             return Ok(());
@@ -745,7 +745,7 @@ impl BatchWriter for MysqlBatchWriter<'_> {
         let Err((statement_index, error)) = self.apply_statements(statements, &cancel).await else {
             return Ok(());
         };
-        // 回滚失败时保留原始错误，并标记结果未知。
+        // Keep the original error if rollback fails, and mark the outcome unknown.
         let outcome_unknown = self.finish("ROLLBACK").await.is_err();
         Err(BatchError {
             statement_index,
@@ -874,7 +874,7 @@ fn parse_mysql_ident_token(input: &str) -> Option<(String, &str)> {
     Some((input[..end].to_owned(), &input[end..]))
 }
 
-/// 匹配 MySQL `SHOW GRANTS` 数据库级模式（支持 `\_` / `\%` 转义与 LIKE 通配符）。
+/// Match a MySQL `SHOW GRANTS` schema pattern (supports `\_` / `\%` escapes and LIKE wildcards).
 fn mysql_schema_pattern_matches(pattern: &str, namespace: &str) -> bool {
     enum Token {
         Literal(char),

@@ -88,7 +88,7 @@ pub fn t_fmt(msg: Msg, args: &[(&str, &str)]) -> SharedString {
     SharedString::from(tf(msg, args))
 }
 
-/// 单遍替换：已代入的值不会再被当作占位符，参数顺序无关。
+/// Single-pass substitution: substituted values are never treated as placeholders again; argument order does not matter.
 fn interpolate(template: &str, args: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;

@@ -26,7 +26,7 @@ async fn endpoint(port: &str, namespace: &str) -> Endpoint {
     connect("mysql", port, namespace).await
 }
 
-/// MySQL 与 MariaDB 共用的同步场景；返回源库和目标库。
+/// Shared MySQL/MariaDB sync fixture; returns the source and target databases.
 async fn endpoints(scheme: &str, variable: &str) -> (Endpoint, Endpoint) {
     let port = std::env::var(variable).unwrap_or_else(|_| panic!("set {variable}"));
     (

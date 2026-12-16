@@ -1,4 +1,4 @@
-//! 各引擎 live 测试共用的辅助函数。
+//! Shared helpers for per-engine live tests.
 #![allow(dead_code)]
 
 use ace_core::Value;
@@ -17,7 +17,7 @@ pub async fn sql(endpoint: &Endpoint, statement: &str) -> Vec<Vec<Value>> {
         .rows
 }
 
-/// live 测试用固定表名：开始前清掉上次中断留下的同名表，结束时再删除。有外键时子表排在前面。
+/// Fixed table names for live tests: drop leftover tables from a previous interrupted run before starting, and drop again at the end. Child tables come first when foreign keys exist.
 pub async fn drop_tables(endpoints: &[&Endpoint], tables: &[&str]) {
     for endpoint in endpoints {
         for table in tables {
@@ -30,7 +30,7 @@ pub async fn drop_tables(endpoints: &[&Endpoint], tables: &[&str]) {
     }
 }
 
-/// Oracle 刚建的表要过一两秒才能在只读事务里读到，期间按提示稍后重试。
+/// Newly created Oracle tables can take a second or two to become visible in a read-only transaction; retry later when that note is returned.
 pub async fn compare(pair: &Pair, scope: &[String], mode: Mode) -> Plan {
     loop {
         match pair.compare(scope, mode, &CancelToken::new(), |_| {}).await {
@@ -42,7 +42,7 @@ pub async fn compare(pair: &Pair, scope: &[String], mode: Mode) -> Plan {
     }
 }
 
-/// 2500 行按 2000 行一批写入，第 2400 行与目标冲突：整表事务全部回滚，只剩冲突行；按批提交保留第一批。
+/// 2500 rows written in batches of 2000, with a conflict on row 2400: table transactions roll everything back leaving only the conflicting row; batch commits keep the first batch.
 pub async fn commit_modes(
     source: &Endpoint,
     target: &Endpoint,
@@ -107,8 +107,8 @@ pub fn changes(plan: &Plan, table: &str) -> [u64; 3] {
     [counts.insert, counts.update, counts.keep]
 }
 
-/// 文本主键跨多页比对：大小写与多字节字符混排时，两端扫描顺序必须一致，否则会把同一行误判为新增或更新。
-/// `fill` 写入 2500 行 (k, v)，k = 前缀 || v，前缀按 v % 4 取 'a'、'B'、'中'、'é'。
+/// Text primary keys compared across pages: when case and multi-byte characters are mixed, both sides must scan in the same order or the same row is misclassified as insert/update.
+/// `fill` writes 2500 rows (k, v) where k = prefix || v and the prefix cycles 'a', 'B', '中', 'é' by v % 4.
 pub async fn text_keys(
     source: &Endpoint,
     target: &Endpoint,

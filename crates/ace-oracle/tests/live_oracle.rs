@@ -55,7 +55,7 @@ async fn connection_recovers_after_timeouts_and_cancellation() {
             .rows
     };
 
-    // 超时后驱动可能自行断开；下一次调用应自动重连，并恢复之前切换的 schema。
+    // After a timeout the driver may disconnect; the next call should reconnect and restore the previously selected schema.
     connection.use_database("SYSTEM").await.unwrap();
     let started = std::time::Instant::now();
     let timed_out = connection

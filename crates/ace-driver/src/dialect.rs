@@ -61,7 +61,7 @@ pub trait Dialect: Send + Sync {
         format!("EXPLAIN {query}")
     }
 
-    /// 切换当前库（Oracle 为当前 schema）的语句。
+    /// Statement that switches the current database (or current schema on Oracle).
     fn use_database_sql(&self, name: &str) -> String {
         format!("USE {}", self.quote_ident(name))
     }

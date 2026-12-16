@@ -1,4 +1,4 @@
-//! 会话、身份与目录查询上的引擎差异。值与 SQL 表达式上的差异在 data.rs 按 Family 分派。
+//! Engine differences for session, identity, and catalog queries. Value/SQL expression differences are dispatched by Family in data.rs.
 
 use crate::Endpoint;
 use ace_core::{AceError, AceResult, EngineKind, Value};
@@ -6,10 +6,10 @@ use ace_driver::{CancelToken, TableMeta, TriggerMeta};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Family {
-    /// MySQL 与 MariaDB
+    /// MySQL and MariaDB
     Mysql,
     Oracle,
-    /// PostgreSQL 与 KingbaseES（PG 兼容模式）
+    /// PostgreSQL and KingbaseES (PostgreSQL-compatible mode)
     Postgres,
     Sqlite,
 }
@@ -24,7 +24,7 @@ impl Family {
         }
     }
 
-    /// 第 `position` 个（从 1 开始）绑定参数的占位符。
+    /// Placeholder for the `position`-th bind parameter (1-based).
     pub fn bind_marker(self, position: usize) -> String {
         match self {
             Self::Oracle => format!(":{position}"),
@@ -40,7 +40,7 @@ impl Endpoint {
     }
 }
 
-/// 同一个库在两端出现时身份相同；执行前据此确认目标没有被替换。
+/// Identity is equal when the same database appears on both sides; used before apply to confirm the target was not replaced.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Identity {
     engine: EngineKind,
@@ -95,7 +95,7 @@ pub(crate) async fn identity(endpoint: &Endpoint, cancel: &CancelToken) -> AceRe
             }
         }
         Family::Sqlite => {
-            // 内存库没有文件路径，只能以连接区分。
+            // In-memory databases have no file path, so identity falls back to the connection id.
             let file = database[0].as_str().unwrap_or_default();
             let path = std::fs::canonicalize(file)
                 .map(|path| path.display().to_string())
@@ -111,7 +111,7 @@ pub(crate) async fn identity(endpoint: &Endpoint, cancel: &CancelToken) -> AceRe
     })
 }
 
-/// 两端在同一时刻的只读快照内对比。
+/// Compare both sides inside a read-only snapshot taken at the same moment.
 pub(crate) async fn begin_read_snapshot(
     endpoint: &Endpoint,
     cancel: &CancelToken,
@@ -139,7 +139,7 @@ pub(crate) async fn end_read_snapshot(endpoint: &Endpoint) -> AceResult<()> {
         .map(drop)
 }
 
-/// 写入前的会话设置：严格模式、外键检查、UTC 时区。
+/// Session setup before writes: strict mode, foreign-key checks, and UTC time zone.
 pub(crate) async fn prepare_session(target: &Endpoint, cancel: &CancelToken) -> AceResult<()> {
     let sql = match target.family() {
         Family::Mysql => {
@@ -152,7 +152,7 @@ pub(crate) async fn prepare_session(target: &Endpoint, cancel: &CancelToken) -> 
     target.execute(sql, cancel).await.map(drop)
 }
 
-/// 目标表上会被写入触发的启用状态触发器。
+/// Enabled triggers on the target table that would fire for the write.
 pub(crate) async fn triggers(
     endpoint: &Endpoint,
     table: &str,
@@ -206,7 +206,7 @@ pub(crate) async fn triggers(
     Ok(triggers)
 }
 
-/// 更新本表键值是否会级联修改其他表的行。Oracle 不支持 ON UPDATE 级联。
+/// Whether updating this table's key values would cascade to rows in other tables. Oracle has no ON UPDATE cascade.
 pub(crate) async fn cascading_updates(
     endpoint: &Endpoint,
     table: &str,
@@ -237,7 +237,7 @@ pub(crate) async fn cascading_updates(
     Ok(!endpoint.query_table(sql, table, cancel).await?.is_empty())
 }
 
-/// PostgreSQL / Oracle 显式写入键值不会推进序列；插入后把表自有的递增序列推进到最大值。
+/// Explicitly inserting key values does not advance PostgreSQL/Oracle sequences; after inserts, advance owned ascending sequences to the table maximum.
 pub(crate) async fn advance_sequences(
     target: &Endpoint,
     meta: &TableMeta,
@@ -302,7 +302,7 @@ pub(crate) async fn advance_sequences(
     Ok(())
 }
 
-/// 提取 SQLite DDL 中未加引号且不在字符串/注释里的词元（全大写），避免把列名或注释里的单词误判为关键字。
+/// Extract unquoted SQLite DDL tokens outside strings/comments (uppercased) so identifiers or comment words are not mistaken for keywords.
 pub(crate) fn sqlite_ddl_has_keyword(sql: &str, phrase: &str) -> bool {
     let want: Vec<String> = phrase
         .split_whitespace()
@@ -322,14 +322,14 @@ fn sqlite_unquoted_words(sql: &str) -> Vec<String> {
     let mut words = Vec::new();
     while i < len {
         match bytes[i] {
-            // 行注释 -- ...
+            // Line comment -- ...
             b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
                 i += 2;
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
                 }
             }
-            // 块注释 /* ... */
+            // Block comment /* ... */
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
                 i += 2;
                 while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
@@ -337,7 +337,7 @@ fn sqlite_unquoted_words(sql: &str) -> Vec<String> {
                 }
                 i = (i + 2).min(len);
             }
-            // 单引号字符串 / 双引号标识符 / 反引号标识符
+            // Single-quoted string / double-quoted identifier / backtick identifier
             q @ (b'\'' | b'"' | b'`') => {
                 i += 1;
                 while i < len {
@@ -353,7 +353,7 @@ fn sqlite_unquoted_words(sql: &str) -> Vec<String> {
                     }
                 }
             }
-            // 方括号标识符 [...]
+            // Bracket identifier [...]
             b'[' => {
                 i += 1;
                 while i < len && bytes[i] != b']' {

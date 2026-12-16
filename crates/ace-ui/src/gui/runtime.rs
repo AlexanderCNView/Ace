@@ -696,7 +696,7 @@ pub async fn fetch_database_columns(
         return map;
     }
 
-    // 每种引擎返回同样的五列：表、列、类型、可空（YES/Y）、键（MySQL 的 COLUMN_KEY）。
+    // Every engine returns the same five columns: table, column, type, nullable (YES/Y), key (MySQL COLUMN_KEY).
     let sql = match engine {
         EngineKind::Mysql | EngineKind::MariaDb => {
             "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY \

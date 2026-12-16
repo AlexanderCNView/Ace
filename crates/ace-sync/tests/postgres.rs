@@ -99,7 +99,7 @@ async fn postgres_structure_data_sequences_and_conflicts() {
         sql(&target, &rows("ace_dst")).await
     );
 
-    // 显式写入的键值之后，序列必须越过目标表已有的最大值。
+    // After explicitly inserting key values, sequences must advance past the target table's current maximum.
     let next = sql(
         &target,
         &format!("INSERT INTO ace_dst.{parent} (label) VALUES ('next') RETURNING id"),

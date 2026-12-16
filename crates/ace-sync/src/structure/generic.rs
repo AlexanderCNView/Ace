@@ -1,4 +1,4 @@
-//! PostgreSQL 系与 SQLite 的结构读取：驱动元数据之外补齐外键、普通索引与复杂特性标记。
+//! Structure reading for PostgreSQL-family and SQLite engines: enrich driver metadata with foreign keys, ordinary indexes, and complex-feature flags.
 
 use super::{identifiers, Definition, Key, Table};
 use crate::engine::Family;
@@ -37,7 +37,7 @@ async fn enrich_postgres(
         "(SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                              WHERE n.nspname = $1::text AND c.relname = $2::text)";
 
-    // format_type 把精度放在时区后缀之前，驱动拼出的类型名不能直接用于 DDL。
+    // format_type puts precision before the time-zone suffix, so the driver-assembled type name cannot be used in DDL as-is.
     let columns = endpoint.query_table(&format!(
             "SELECT attname::text, format_type(atttypid, atttypmod), COALESCE(to_jsonb(a) ->> 'attgenerated', '')
              FROM pg_attribute a WHERE attrelid = {RELATION} AND attnum > 0 AND NOT attisdropped ORDER BY attnum"
@@ -109,7 +109,7 @@ async fn enrich_postgres(
         })
         .collect();
 
-    // 不属于约束的索引；无法用 CREATE INDEX 复现的保留完整定义，只用于差异提示。
+    // Indexes that are not constraints; keep the full definition when CREATE INDEX cannot reproduce them, for diff notes only.
     let indexes = endpoint.query_table(&format!(
             "SELECT ic.relname::text, pg_get_indexdef(i.indexrelid),
                     (i.indpred IS NOT NULL OR i.indexprs IS NOT NULL OR am.amname <> 'btree'
@@ -241,7 +241,7 @@ pub(super) fn table(meta: TableMeta, dialect: &dyn Dialect, family: Family) -> T
             .map(|column| column.name.clone())
             .collect(),
     };
-    // SQLite 的 AUTOINCREMENT 只能写在列定义里。
+    // SQLite AUTOINCREMENT can only appear in a column definition.
     let autoincrement = (sqlite && crate::engine::sqlite_ddl_has_keyword(create_sql, "AUTOINCREMENT"))
         .then(|| primary.first().filter(|_| primary.len() == 1))
         .flatten();
@@ -351,7 +351,7 @@ pub(super) fn table(meta: TableMeta, dialect: &dyn Dialect, family: Family) -> T
     }
 }
 
-/// DDL 只接受内置类型语法，避免把另一库里的自定义类型照搬过去。
+/// DDL only accepts built-in type syntax so custom types from another database are not copied over.
 fn builtin(raw: &str) -> bool {
     let mut base = raw.trim().to_ascii_lowercase();
     if let Some(start) = base.find('(') {
@@ -456,7 +456,7 @@ fn default_literal(
     if default.parse::<i128>().is_ok() || matches!(upper.as_str(), "TRUE" | "FALSE" | "NULL") {
         return Some(default.into());
     }
-    // PostgreSQL 把字符串默认值展示成 'value'::type。
+    // PostgreSQL displays string defaults as 'value'::type.
     let quoted = match default.rfind("'::").filter(|_| postgres) {
         Some(end) => &default[..=end],
         None => default,

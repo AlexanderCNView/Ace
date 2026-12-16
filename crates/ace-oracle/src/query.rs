@@ -39,7 +39,7 @@ pub(crate) fn execute_bound(
         let params = oracle_params(values)?;
         let params: Vec<_> = params.iter().map(|value| value.as_ref()).collect();
         let mut statement = prepare(connection, sql)?;
-        // PL/SQL 需要末尾分号，普通 SQL 需要去掉客户端的终止符。
+        // PL/SQL needs a trailing semicolon; ordinary SQL must drop the client terminator.
         if sql != without_terminator && !statement.is_plsql() {
             statement = prepare(connection, without_terminator)?;
         }
@@ -68,7 +68,7 @@ pub(crate) fn execute_bound(
                 .execute(&params)
                 .map_err(query_error)?
                 .rows_affected();
-            // 与其他引擎的自动提交保持一致；同步的批量写入由调用方掌控事务边界。
+            // Match other engines' autocommit behaviour; sync batch writers own their own transaction boundaries.
             if autocommit && (statement.is_dml() || statement.is_plsql()) {
                 connection.commit().map_err(query_error)?;
             }
@@ -202,7 +202,7 @@ fn exact_number(value: String) -> Value {
     } else if let Ok(n) = value.parse::<u64>() {
         Value::U64(n)
     } else {
-        // NUMBER 的十进制有效位可能超出 f64，保留原始精度。
+        // NUMBER decimal precision may exceed f64; keep the original text.
         Value::String(value)
     }
 }

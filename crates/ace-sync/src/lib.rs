@@ -1,4 +1,4 @@
-//! 同引擎两个库之间的单向结构与数据同步。连接对由同步任务独占。
+//! One-way structure and data sync between two schemas of the same engine. The connection pair is exclusive to the sync job.
 
 mod data;
 mod data_plan;
@@ -55,7 +55,7 @@ impl Endpoint {
             .collect())
     }
 
-    /// 目录查询：依次绑定命名空间与表名。
+    /// Catalog query that binds namespace then table name.
     async fn query_table(
         &self,
         sql: &str,
@@ -66,7 +66,7 @@ impl Endpoint {
         self.query(sql, &params, cancel).await
     }
 
-    /// 带绑定参数的查询，只返回行。
+    /// Bound-parameter query that returns rows only.
     async fn query(
         &self,
         sql: &str,
@@ -89,13 +89,13 @@ pub enum Mode {
     Merge,
 }
 
-/// 数据写入的提交粒度。
+/// Commit granularity for data writes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Commit {
-    /// 每批（2000 行 / 4MB）一个事务。
+    /// One transaction per batch (2000 rows / 4MB).
     #[default]
     Batch,
-    /// 每张表一个事务，出错时整表回滚。
+    /// One transaction per table; roll the whole table back on error.
     Table,
 }
 
@@ -183,7 +183,7 @@ enum Payload {
 }
 
 impl Plan {
-    /// 勾选一条结构变更会带上它依赖的变更；取消勾选会一并取消依赖它的变更。
+    /// Selecting a structure change also selects its dependencies; deselecting also deselects dependents.
     pub fn toggle(&mut self, table: usize, index: usize) {
         match &self.payload {
             Payload::Structure(plan) => {
@@ -213,7 +213,7 @@ impl Plan {
         self.tables.iter().any(|table| table.pending(self.mode))
     }
 
-    /// 只读预览，用于导出；执行永远只消费审阅过的计划。
+    /// Read-only preview for export; apply always consumes a reviewed plan.
     pub fn sql(&self) -> String {
         self.statements()
             .iter()
@@ -221,7 +221,7 @@ impl Plan {
             .collect()
     }
 
-    /// 界面每帧判断能否导出，只看有没有语句，不拼接 SQL。
+    /// Cheap per-frame check for whether export is possible: looks for statements without building SQL.
     pub fn has_sql(&self) -> bool {
         !self.statements().is_empty()
     }
@@ -232,12 +232,12 @@ impl Plan {
                 .into_iter()
                 .filter_map(|index| plan.changes[index].sql.as_deref())
                 .collect(),
-            // 数据计划只导出审阅样例，不生成可执行脚本。
+            // Data plans export review samples only; they do not generate an executable script.
             Payload::Data(_) | Payload::Empty => Vec::new(),
         }
     }
 
-    /// 消费审阅过的计划。永远不接受视图传来的 SQL。
+    /// Consume a reviewed plan. Never accept SQL pasted from the UI.
     pub async fn apply(
         self,
         commit: Commit,
@@ -270,7 +270,7 @@ impl Plan {
 }
 
 impl Pair {
-    /// 两条连接必须由本次同步独占。
+    /// Both connections must be exclusive to this sync job.
     pub async fn new(source: Endpoint, target: Endpoint) -> Result<Self> {
         if source.engine() != target.engine()
             || source.namespace.is_empty()
@@ -344,7 +344,7 @@ impl Pair {
         })
     }
 
-    /// 两端都在只读快照内对比，COUNT 与分页扫描看到的是同一时刻的数据。
+    /// Compare both sides inside read-only snapshots so COUNT and paged scans see the same moment.
     async fn compare_data(
         &self,
         names: &[String],
@@ -536,7 +536,7 @@ fn toggle_with_dependencies(
     }
 }
 
-/// 进度最多每 100ms 刷新一次，完成时总会刷新。
+/// Progress updates at most every 100ms, and always on completion.
 pub(crate) struct ProgressReporter<'a> {
     completed: u64,
     total: Option<u64>,
@@ -590,7 +590,7 @@ pub(crate) fn check_cancel(cancel: &CancelToken) -> AceResult<()> {
     }
 }
 
-/// 写入中途停止。还没有任何提交、目标库确定未变时取消原样返回，否则带上已提交数量。
+/// Stop mid-write. If nothing was committed and the target is unchanged, return cancel as-is; otherwise include committed counts.
 fn stopped(
     applied: u64,
     table: &str,
@@ -615,7 +615,7 @@ fn stopped(
     }))
 }
 
-/// 事务之外的失败。
+/// Failure outside a write transaction.
 fn apply_error(applied: u64, table: &str, cause: impl Into<Error>) -> Error {
     stopped(applied, table, None, Outcome::Stopped, cause.into())
 }
@@ -655,7 +655,7 @@ async fn apply_structure(
         let change = &plan.changes[index];
         let sql = change.sql.as_deref().expect("validated selection");
         target.execute(sql, cancel).await.map_err(|error| {
-            // 执行中被取消时服务端可能已执行完这条 DDL（MySQL/Oracle 隐式提交），结果按未知上报。
+            // If cancelled mid-statement the server may already have run the DDL (MySQL/Oracle implicit commit); report the outcome as unknown.
             let outcome = match error {
                 AceError::Cancelled => Outcome::Unknown,
                 _ => Outcome::Stopped,
@@ -740,7 +740,7 @@ async fn apply_data(
     prepare_target(pair, cancel).await?;
     reporter.set_total(ranges.iter().map(|range| writes(&range.name)).sum());
     let mut applied = 0;
-    // 按外键顺序逐表写入，基线每表只复验一次。
+    // Write tables in foreign-key order and re-verify each table baseline only once.
     for range in ranges {
         let name = &range.name;
         verify_data_baseline(target, plan, name, cancel)
@@ -842,7 +842,7 @@ async fn apply_data(
     Ok(())
 }
 
-/// 失败信息带上出错行的键，便于定位；只有确知是哪条语句时才附带。
+/// Attach the failing row key when known so the error is easier to locate.
 fn batch_error(
     applied: u64,
     table: &str,

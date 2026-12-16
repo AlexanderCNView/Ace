@@ -27,7 +27,7 @@ pub struct BatchError {
 }
 
 impl BatchError {
-    /// 不知道是哪条语句、也不确定事务是否已提交（提交失败、写入线程异常等）。
+    /// The failing statement is unknown and the transaction outcome may be unknown (commit failure, writer panic, etc.).
     pub fn unknown(error: AceError) -> Self {
         Self {
             statement_index: None,
@@ -36,7 +36,7 @@ impl BatchError {
         }
     }
 
-    /// 事务结束后又被调用。
+    /// Called after the transaction has already ended.
     pub fn ended() -> Self {
         Self::unknown(transaction_ended())
     }
@@ -56,8 +56,8 @@ pub fn require_one_affected_row(affected: u64) -> AceResult<()> {
     }
 }
 
-/// 一个写事务：可多次 `apply`，最后 `commit` 或 `rollback`；每条语句必须恰好影响一行。
-/// `apply` 或 `checkpoint` 出错时事务已回滚（或结果未知），之后不可再用；未结束即被丢弃时回滚。
+/// One write transaction: may `apply` multiple times, then `commit` or `rollback`; each statement must affect exactly one row.
+/// On `apply`/`checkpoint` error the transaction is rolled back (or outcome unknown) and must not be reused; dropping an unfinished writer rolls back.
 #[async_trait]
 pub trait BatchWriter: Send {
     async fn apply(
@@ -65,7 +65,7 @@ pub trait BatchWriter: Send {
         statements: &[BoundStatement],
         cancel: CancelToken,
     ) -> Result<(), BatchError>;
-    /// 提交已写入的部分，并在同一会话上继续新事务，保留权限检查与预编译语句。
+    /// Commit what has been written and continue a new transaction on the same session, keeping privilege checks and prepared statements.
     async fn checkpoint(&mut self) -> Result<(), BatchError>;
     async fn commit(self: Box<Self>) -> Result<(), BatchError>;
     async fn rollback(self: Box<Self>) -> AceResult<()>;

@@ -98,7 +98,7 @@ pub(crate) async fn compare(
     Ok(plan)
 }
 
-/// 写入按外键顺序执行；多表环在对比阶段就阻断，避免执行到一半才失败。
+/// Writes run in foreign-key order; multi-table cycles are blocked during compare so apply does not fail halfway.
 fn order_by_foreign_keys(plan: &mut DataPlan, work: &[(Table, u64, u64)], mode: Mode) {
     let parents: HashMap<_, _> = work
         .iter()
@@ -145,7 +145,7 @@ struct Dependency<'a> {
     pending: bool,
 }
 
-/// 只有待写入的父表约束顺序；自引用放行。返回（执行顺序，成环的节点）。
+/// Order only among parent tables that still need writes; self-references are allowed. Returns (execution order, nodes in a cycle).
 fn order_by_dependencies(nodes: &[Dependency<'_>]) -> (Vec<usize>, Vec<usize>) {
     let mut waiting: Vec<_> = (0..nodes.len()).collect();
     let mut order = Vec::with_capacity(waiting.len());
@@ -197,7 +197,7 @@ impl Table {
         {
             return Err(Note::InnoDbRequired.into());
         }
-        // ON CONFLICT REPLACE 会在唯一冲突时静默删除目标行，写入前无法察觉。
+        // ON CONFLICT REPLACE silently deletes target rows on unique conflicts, which cannot be detected before writing.
         if family == Family::Sqlite
             && right
                 .create_sql
@@ -233,7 +233,7 @@ impl Table {
                 .is_some_and(|extra| extra.to_ascii_uppercase().contains("ON UPDATE"));
             columns.push(compatible);
         }
-        // SQLite 单列 INTEGER PRIMARY KEY 是 rowid 别名，永远非空，但 table_info 报告为可空。
+        // A SQLite single-column INTEGER PRIMARY KEY is a rowid alias and is never null, even though table_info reports it nullable.
         if family == Family::Sqlite {
             let primary: Vec<_> = left
                 .columns
@@ -338,8 +338,8 @@ impl Table {
     }
 }
 
-/// PG 12 起的非确定性排序规则（如大小写不敏感的 ICU）让唯一约束把字节不同的值视为相等，与按字节比对的键冲突。
-/// 经 to_jsonb 读取 collisdeterministic：旧版本没有该列时结果为空，不必分版本。
+/// Non-deterministic collations since PG 12 (e.g. case-insensitive ICU) make unique constraints treat different bytes as equal, which conflicts with byte-wise key compare.
+/// Read collisdeterministic via to_jsonb: older versions without that column return empty, so no version branching is needed.
 async fn postgres_nondeterministic_columns(
     endpoint: &Endpoint,
     table: &str,
@@ -550,7 +550,7 @@ fn indexed_key_order<'a>(
     names.iter().map(String::as_str).collect()
 }
 
-/// 归并两路按键有序的流：只剩一侧时由该侧先出，两侧都空时结束。
+/// Merge two key-ordered streams: when only one side remains it drains first; finish when both are empty.
 fn merge_order<T: Ord>(left: Option<T>, right: Option<T>) -> Option<Ordering> {
     match (left, right) {
         (Some(left), Some(right)) => Some(left.cmp(&right)),
@@ -577,7 +577,7 @@ enum DataKind {
     Bytes,
     Temporal,
     Boolean,
-    /// SQLite 无固定类型的列：按存储类原样读写。
+    /// SQLite columns without a fixed type: read and write the storage class as-is.
     Dynamic,
 }
 
@@ -585,7 +585,7 @@ struct Column {
     name: String,
     family: Family,
     kind: DataKind,
-    /// PostgreSQL 绑定参数以文本传输，再 CAST 到此类型。
+    /// PostgreSQL bind parameters are sent as text and CAST to this type.
     cast_type: String,
     nullable: bool,
     precision: Option<u32>,
@@ -656,7 +656,7 @@ impl Column {
             || extra.contains("STORED GENERATED")
             || extra == "generated";
         let cast_type = match meta.data_type.as_str() {
-            // 不带长度的 character 等于 character(1)，会截断。
+            // character without a length is character(1) and truncates.
             "character" => "bpchar".to_owned(),
             other => other.to_owned(),
         };
@@ -682,7 +682,7 @@ impl Column {
         })
     }
 
-    /// Oracle 超过 500 字符的文本无法转成 RAW 比较，只能按哈希比较，也不能作为键。
+    /// Oracle text longer than 500 characters cannot be compared as RAW, so it is hashed instead and cannot be used as a key.
     fn long_oracle_text(&self) -> bool {
         self.family == Family::Oracle
             && self.kind == DataKind::Text
@@ -699,7 +699,7 @@ impl Column {
         }
     }
 
-    /// 排序与分页使用的键表达式：文本键按字节序比较，与内存中的合并顺序一致。
+    /// Key expression used for ordering and paging: text keys compare by bytes, matching in-memory merge order.
     fn key_expr(&self, dialect: &dyn Dialect) -> String {
         let name = dialect.quote_ident(&self.name);
         if self.kind != DataKind::Text {
@@ -751,7 +751,7 @@ impl Column {
         }
     }
 
-    /// 文本与二进制键以字节绑定，和 key_expr 的字节序表达式比较。
+    /// Bind text and binary keys as bytes and compare them with key_expr's byte-order expression.
     fn key_bound(&self, bind: &str) -> String {
         if !matches!(self.kind, DataKind::Text | DataKind::Bytes) {
             return self.bound_value(bind);
@@ -763,7 +763,7 @@ impl Column {
         }
     }
 
-    /// 乐观并发条件：目标行仍等于对比时读到的旧值。
+    /// Optimistic concurrency predicate: the target row still equals the old values read during compare.
     fn equals_old(&self, name: &str, bind: &str) -> String {
         match (self.family, self.kind) {
             (Family::Mysql, DataKind::Text) => {
@@ -824,7 +824,7 @@ impl Column {
     }
 }
 
-/// SQLite 按声明类型的亲和性归类；只有整数与文本亲和性可作为键。
+/// Classify SQLite by declared-type affinity; only integer and text affinities may be keys.
 fn sqlite_kind(declared: &str) -> DataKind {
     if declared.contains("INT") {
         DataKind::Integer
@@ -944,7 +944,7 @@ impl<'a> Reader<'a> {
             format!(" WHERE {}", alternatives.join(" OR "))
         });
         let page_limit = if family == Family::Mysql {
-            // 绑定分页大小让首页和后续页都通过 MySQL 二进制协议返回数值与时间类型。
+            // Bind the page size so the first and later pages both return numeric/temporal types via the MySQL binary protocol.
             format!("LIMIT {}", binds.push(&Value::U64(self.page_rows as u64)))
         } else {
             dialect.limit_offset(self.page_rows, 0)
@@ -1031,7 +1031,7 @@ fn declared_row_bytes(columns: &[Column], keys: &[&Column]) -> usize {
             .saturating_add(std::mem::size_of::<Value>())
     });
     let key_values = keys.iter().map(|column| {
-        // 文本键额外读取按排序规则转换后的权重，再编码为十六进制。
+        // For text keys also read the collation weight and encode it as hex.
         let expansion = match (column.family, column.kind) {
             (Family::Mysql, DataKind::Text) => 64,
             (_, DataKind::Text) => 2,
@@ -1125,7 +1125,7 @@ async fn compare_rows(
         check_cancel(cancel)?;
         let units = match (source_rows.needs_page(), target_rows.needs_page()) {
             (true, true) => {
-                // 等两边都归还连接后再传播错误，保证读快照能正常回滚。
+                // Propagate the error only after both sides return their connections so read snapshots can roll back cleanly.
                 let (left, right) =
                     tokio::join!(source_rows.read_page(cancel), target_rows.read_page(cancel),);
                 left?.saturating_add(right?)
@@ -1332,7 +1332,7 @@ fn old_values(table: &Table, dialect: &dyn Dialect, row: &Row, bindings: &mut Bi
         .join(" AND ")
 }
 
-/// 行的键，如 `id = 2, code = "A"`；精确数值以文本读出，不加引号。
+/// Row key such as `id = 2, code = "A"`; exact numbers are read as text and left unquoted.
 fn describe_key(table: &Table, row: &Row) -> String {
     table
         .keys

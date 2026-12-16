@@ -85,7 +85,7 @@ async fn cancellable_pg<T>(
         biased;
         result = &mut work => result,
         () = cancel.cancelled() => {
-            // 等执行端和中断请求结束后，才释放客户端锁。
+            // Wait for both the work and the cancel request to finish before releasing the client lock.
             let (result, _) = tokio::join!(&mut work, interrupt.cancel_query(NoTls));
             result
         }
@@ -101,7 +101,7 @@ async fn cancellable_pg<T>(
     }
 }
 
-/// 参数统一以文本协议传输；SQL 端用显式 CAST 决定目标类型。
+/// Bind parameters as text; the SQL side CAST decides the target type.
 fn text_params(values: &[Value]) -> AceResult<Vec<Option<String>>> {
     values
         .iter()
@@ -818,14 +818,14 @@ impl Connection for PostgresConnection {
     }
 }
 
-/// 事务期间独占客户端；未结束即被丢弃时，锁随 ROLLBACK 交给后台任务，回滚完才释放。
+/// Owns the client for the transaction; if dropped unfinished, the lock moves with ROLLBACK onto a background task and is released after rollback.
 struct PostgresBatchWriter {
     client: Option<OwnedMutexGuard<Client>>,
     prepared: HashMap<String, Statement>,
 }
 
 impl PostgresBatchWriter {
-    /// 结束事务并释放客户端。
+    /// Finish the transaction and release the client.
     async fn finish(&mut self, sql: &str, action: &'static str) -> AceResult<()> {
         match self.client.take() {
             Some(client) => client
@@ -888,7 +888,7 @@ impl BatchWriter for PostgresBatchWriter {
         let Err((statement_index, error)) = self.apply_statements(statements, &cancel).await else {
             return Ok(());
         };
-        // 回滚失败时保留原始错误，并标记结果未知。
+        // Keep the original error if rollback fails, and mark the outcome unknown.
         let outcome_unknown = self
             .finish("ROLLBACK", "Roll back transaction")
             .await
@@ -925,7 +925,7 @@ impl BatchWriter for PostgresBatchWriter {
 }
 
 impl Drop for PostgresBatchWriter {
-    /// 没有 runtime 时连接任务也已停止，连接断开后服务端自动回滚。
+    /// Without a runtime the connection task is already gone; the server rolls back when the connection drops.
     fn drop(&mut self) {
         if let (Some(client), Ok(runtime)) =
             (self.client.take(), tokio::runtime::Handle::try_current())

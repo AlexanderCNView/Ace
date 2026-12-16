@@ -141,7 +141,7 @@ impl Definition {
         }
     }
 
-    /// 生成不了列定义时，用列描述占位并标记为不支持。
+    /// When a column definition cannot be generated, keep a descriptive placeholder and mark it unsupported.
     fn column(sql: Option<impl Into<String>>, column: &ColumnMeta) -> Self {
         sql.map(Self::from_sql)
             .unwrap_or_else(|| Self::unsupported(column_description(column)))
@@ -153,7 +153,7 @@ struct Key {
     name: String,
     definition: Definition,
     columns: Vec<String>,
-    /// 与 columns 一一对应；为空表示全部升序。
+    /// Parallel to columns; empty means every column is ascending.
     descending: Vec<bool>,
     is_constraint: bool,
     primary: bool,
@@ -206,7 +206,7 @@ pub(crate) fn names(objects: &[DatabaseObject], kind: ObjectKind) -> BTreeSet<&s
         .collect()
 }
 
-/// 同步使用的表元数据：驱动元数据加上各引擎补齐的目录信息。结构对比、数据对比与执行前复验共用。
+/// Table metadata used by sync: driver metadata plus per-engine catalog details. Shared by structure compare, data compare, and pre-apply recheck.
 pub(crate) async fn table_meta(
     endpoint: &Endpoint,
     name: &str,
@@ -469,7 +469,7 @@ impl TableContext<'_> {
         self.family == Family::Sqlite
     }
 
-    /// PostgreSQL 与 SQLite 的索引名不能带模式前缀。
+    /// PostgreSQL and SQLite index names must not be schema-qualified.
     fn index_name(&self, name: &str) -> String {
         match self.family {
             Family::Oracle => self.qualified(name),
@@ -673,7 +673,7 @@ fn create_table(
         builder.unsupported(ctx.name, ctx.name, Note::SourceDefinition);
         return;
     };
-    // MySQL 的 AUTO_INCREMENT 列必须在 CREATE TABLE 里带索引；SQLite 无法事后添加约束。
+    // MySQL AUTO_INCREMENT columns must be indexed in CREATE TABLE; SQLite cannot add constraints afterwards.
     let inline = |key: &Key| ctx.mysql() || ctx.sqlite() && key.is_constraint;
     if source.keys.values().any(inline) {
         let keys: Option<Vec<_>> = source
@@ -722,7 +722,7 @@ fn compare_columns(ctx: &TableContext<'_>, source: &Table, target: &Table, build
         .collect();
     let mut previous = None;
     for column in &source.meta.columns {
-        // 每一列都成为下一列 ADD COLUMN ... AFTER 的参照，无论本列是否产生变更。
+        // Every column becomes the AFTER anchor for the next ADD COLUMN, whether or not this column itself changes.
         let after = previous.replace(column.name.as_str());
         let new = &source.columns[&column.name];
         let old = target.columns.get(&column.name);
@@ -1058,7 +1058,7 @@ fn fk_clause(ctx: &TableContext<'_>, key: &ForeignKeyMeta, namespace: &str) -> O
             "NO ACTION" => String::new(),
             _ => return None,
         },
-        // SQLite 无法事后添加外键。
+        // SQLite cannot add foreign keys afterwards.
         Family::Oracle | Family::Sqlite => return None,
     };
     Some(format!(

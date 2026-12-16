@@ -19,7 +19,7 @@ pub struct DuplicateTabSnapshot {
 
 /// Build a duplicate snapshot for a connected session.
 ///
-/// Oracle 的服务名和当前模式分别传递，以便新连接恢复当前模式。
+/// Pass Oracle service name and current schema separately so a new connection can restore the schema.
 pub fn snapshot_for_duplicate(
     info: &ConnectionInfo,
     current_db: &str,
